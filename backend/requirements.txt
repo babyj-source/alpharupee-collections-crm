@@ -5,3 +5,4 @@ PyMySQL>=1.1
 cryptography>=43
 requests>=2.32
 gunicorn>=23
+pymongo>=4.8
