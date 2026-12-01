@@ -30,4 +30,25 @@ ROLES = [
             "Reveal a phone number when needed (every reveal is logged)",
         ],
     },
+    {
+        "role": "mkt_head",
+        "label": "Marketing Head",
+        "summary": "Runs the Marketing team: sees every Marketing agent, the dashboards and every overdue customer.",
+        "can": [
+            "See Marketing agent activity, dashboards, call MIS and agent performance",
+            "See all overdue customers and their Marketing history; reveal a number (every reveal is logged)",
+            "Send SMS and WhatsApp payment links, one by one or in bulk; start or pause the Marketing campaign",
+            "Cannot see Collections allocations, priority list, MIS or WhatsApp chats",
+        ],
+    },
+    {
+        "role": "mkt_agent",
+        "label": "Marketing Agent",
+        "summary": "Takes the calls of the Marketing campaign.",
+        "can": [
+            "Go available, take the next customer the campaign connects, save the outcome and a promise to pay",
+            "Send the SMS or WhatsApp payment link to the customer on the line",
+            "See their own calls and performance only; cannot open the overdue list or download anything",
+        ],
+    },
 ]

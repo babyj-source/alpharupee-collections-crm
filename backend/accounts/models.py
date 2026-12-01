@@ -7,6 +7,9 @@ class Role(models.TextChoices):
     ADMIN = "admin", "Admin"
     HEAD = "head", "Head"
     AGENT = "agent", "Agent"
+    # The Marketing team works in the same CRM but never sees Collections accounts, allocations or chats (see permissions.IsSettled).
+    MKT_HEAD = "mkt_head", "Marketing Head"
+    MKT_AGENT = "mkt_agent", "Marketing Agent"
 
 
 class UserManager(BaseUserManager):
@@ -49,6 +52,24 @@ class User(AbstractBaseUser):
     @property
     def is_admin(self):
         return self.role == Role.ADMIN
+
+    @property
+    def sees_all_accounts(self):
+        """May look at any account through the endpoints open to them: the Collections Head and Admin, and the Marketing Head."""
+        return self.role in (Role.HEAD, Role.ADMIN, Role.MKT_HEAD)
+
+    @property
+    def is_mkt_head(self):
+        return self.role == Role.MKT_HEAD
+
+    @property
+    def is_mkt_agent(self):
+        return self.role == Role.MKT_AGENT
+
+    @property
+    def is_marketing(self):
+        """Marketing team member. They reach only the endpoints that say so (allow_marketing), never the Collections ones."""
+        return self.role in (Role.MKT_HEAD, Role.MKT_AGENT)
 
     @property
     def is_locked(self):

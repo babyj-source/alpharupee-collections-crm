@@ -94,7 +94,7 @@ class UserAdminTests(AdminBase):
 
     def test_roles_matrix(self):
         r = client(self.agent).get("/api/roles")
-        self.assertEqual([x["role"] for x in r.json()], ["admin", "head", "agent"])
+        self.assertEqual([x["role"] for x in r.json()], ["admin", "head", "agent", "mkt_head", "mkt_agent"])
 
 
 class PasswordChangeTests(AdminBase):

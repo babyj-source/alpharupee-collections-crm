@@ -14,6 +14,9 @@ class Campaign(models.Model):
     smartflo_campaign_id = models.CharField(max_length=20, blank=True)
     smartflo_list_id = models.CharField(max_length=20, blank=True, help_text="Smartflo lead list the CRM pushes customers into")
     active = models.BooleanField(default=False, help_text="agents can only start a session on an active campaign")
+    team = models.CharField(max_length=12, default="collections", db_index=True,
+                            help_text="collections or marketing. A Marketing campaign is run from the Marketing screens, never from the Collections ones")
+    caller_id = models.CharField(max_length=20, blank=True, help_text="the number the customer sees for this campaign (digits). Empty = the server's SMARTFLO_CALLER_ID")
     per_agent = models.BooleanField(default=False, help_text="each agent gets a Smartflo campaign and lead list of their own (made on their first start), so agents never ring each other's customers")
     last_pushed_at = models.DateTimeField(null=True, blank=True)
     last_pushed_count = models.IntegerField(default=0)

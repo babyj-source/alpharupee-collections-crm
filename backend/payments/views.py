@@ -43,6 +43,8 @@ def _loan(request, data=None):
 class LinkView(APIView):
     """GET: the account's recent payment links and what a new one would be for. POST: make today's link (or return the one already made)."""
 
+    allow_marketing = True   # Marketing may make and refresh a payment link for a customer it can see
+
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "payment"
 
@@ -71,6 +73,8 @@ class LinkView(APIView):
 
 class LinkRefreshView(APIView):
     """Ask Easebuzz whether this link has been paid."""
+
+    allow_marketing = True   # Marketing may make and refresh a payment link for a customer it can see
 
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "payment"

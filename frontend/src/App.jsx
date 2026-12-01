@@ -21,6 +21,9 @@ import Messages from "./Messages.jsx";
 import Audit from "./Audit.jsx";
 import Weights from "./Weights.jsx";
 import Script from "./Script.jsx";
+import MarketingAgent from "./MarketingAgent.jsx";
+import { MktAgents, MktCalls, MktCampaign, MktCustomers, MktOverview } from "./MarketingHead.jsx";
+import { isMarketing } from "./marketing.js";
 
 export default function App() {
   const [user, setUser] = useState(undefined); // undefined = still checking
@@ -48,11 +51,17 @@ export default function App() {
     }
   };
   const head = isHead(user);
-  const tabs = head
+  const mkt = isMarketing(user);
+  const tabs = user.role === "mkt_head"
+    ? [["mkt_overview", "Dashboard"], ["mkt_agents", "Agents and performance"], ["mkt_calls", "Calling MIS"], ["mkt_customers", "Overdue customers"], ["mkt_campaign", "Campaign"]]
+    : user.role === "mkt_agent"
+    ? [["mkt_dialer", "Calling"]]
+    : head
     ? [["dashboard", "Dashboard"], ["priority", "Priority list"], ["loans", "All accounts"], ["callbacks", "Call-backs"], ["chats", "WhatsApp chats"], ["payments", "Payments"], ["ptps", "Promises"], ["allocation", "Allocation"], ["campaigns", "Campaigns"], ["scorecard", "Agent scorecard"], ["calllog", "Call log"], ["messages", "Messages"], ["mis", "MIS"], ["script", "Call script"],
-       ...(user.role === "admin" ? [["users", "Users and roles"], ["audit", "Audit log"], ["weights", "Priority points"]] : [])]
+       ...(user.role === "admin" ? [["mkt_overview", "Marketing dashboard"], ["mkt_campaign", "Marketing campaign"], ["users", "Users and roles"], ["audit", "Audit log"], ["weights", "Priority points"]] : [])]
     : [["dashboard", "My summary"], ["priority", "Priority list"], ["dialer", "Campaigns"], ["loans", "My worklist"], ["customers", "My customers"], ["callbacks", "Call-backs"], ["chats", "WhatsApp chats"], ["payments", "Payments"], ["ptps", "Promises"], ["myperf", "My performance"], ["script", "Call script"]];
 
+  const effectiveTab = mkt && !tab.startsWith("mkt_") ? (user.role === "mkt_head" ? "mkt_overview" : "mkt_dialer") : tab;
   const pick = (id) => { setTab(id); setMenuOpen(false); };
 
   return (
@@ -78,32 +87,38 @@ export default function App() {
         <div className="side-foot">
           <div>
             <strong>{user.name}</strong>
-            <div className="muted small">{{ admin: "Admin", head: "Head" }[user.role] || "Agent"}</div>
+            <div className="muted small">{{ admin: "Admin", head: "Head", mkt_head: "Marketing Head", mkt_agent: "Marketing Agent" }[user.role] || "Agent"}</div>
           </div>
           <button className="ghost" onClick={logout}>Sign out</button>
         </div>
       </aside>
       <main>
-        {tab === "dashboard" && <Dashboard user={user} />}
-        {tab === "loans" && <Loans user={user} />}
-        {tab === "customers" && <Loans user={user} mode="customers" />}
-        {tab === "callbacks" && <Callbacks user={user} />}
-        {tab === "chats" && <Chats user={user} />}
-        {tab === "payments" && <Payments user={user} />}
-        {tab === "ptps" && <Ptps user={user} />}
-        {tab === "priority" && <Priority user={user} />}
-        {tab === "allocation" && head && <Allocation />}
-        {tab === "mis" && head && <Mis />}
-        {tab === "campaigns" && head && <Campaigns user={user} />}
-        {tab === "dialer" && !head && <Dialer />}
-        {tab === "scorecard" && head && <Performance />}
-        {tab === "myperf" && !head && <Performance mine />}
-        {tab === "calllog" && head && <CallLog />}
-        {tab === "messages" && head && <Messages user={user} />}
-        {tab === "script" && <Script user={user} />}
-        {tab === "audit" && user.role === "admin" && <Audit />}
-        {tab === "weights" && user.role === "admin" && <Weights />}
-        {tab === "users" && user.role === "admin" && <Users me={user} />}
+        {effectiveTab === "mkt_overview" && <MktOverview go={pick} />}
+        {effectiveTab === "mkt_agents" && <MktAgents />}
+        {effectiveTab === "mkt_calls" && <MktCalls />}
+        {effectiveTab === "mkt_customers" && <MktCustomers />}
+        {effectiveTab === "mkt_campaign" && <MktCampaign user={user} />}
+        {effectiveTab === "mkt_dialer" && <MarketingAgent />}
+        {!mkt && tab === "dashboard" && <Dashboard user={user} />}
+        {!mkt && tab === "loans" && <Loans user={user} />}
+        {!mkt && tab === "customers" && <Loans user={user} mode="customers" />}
+        {!mkt && tab === "callbacks" && <Callbacks user={user} />}
+        {!mkt && tab === "chats" && <Chats user={user} />}
+        {!mkt && tab === "payments" && <Payments user={user} />}
+        {!mkt && tab === "ptps" && <Ptps user={user} />}
+        {!mkt && tab === "priority" && <Priority user={user} />}
+        {!mkt && tab === "allocation" && head && <Allocation />}
+        {!mkt && tab === "mis" && head && <Mis />}
+        {!mkt && tab === "campaigns" && head && <Campaigns user={user} />}
+        {!mkt && tab === "dialer" && !head && <Dialer />}
+        {!mkt && tab === "scorecard" && head && <Performance />}
+        {!mkt && tab === "myperf" && !head && <Performance mine />}
+        {!mkt && tab === "calllog" && head && <CallLog />}
+        {!mkt && tab === "messages" && head && <Messages user={user} />}
+        {!mkt && tab === "script" && <Script user={user} />}
+        {!mkt && tab === "audit" && user.role === "admin" && <Audit />}
+        {!mkt && tab === "weights" && user.role === "admin" && <Weights />}
+        {!mkt && tab === "users" && user.role === "admin" && <Users me={user} />}
       </main>
     </div>
   );
@@ -130,6 +145,12 @@ const ICONS = {
   script: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="14" y2="17" /></>,
   audit: <><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="M9 12l2 2 4-4" /></>,
   weights: <><line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" /><line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" /><line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" /><line x1="1" y1="14" x2="7" y2="14" /><line x1="9" y1="8" x2="15" y2="8" /><line x1="17" y1="16" x2="23" y2="16" /></>,
+  mkt_overview: <><rect x="3" y="3" width="7" height="7" /><rect x="14" y="3" width="7" height="7" /><rect x="14" y="14" width="7" height="7" /><rect x="3" y="14" width="7" height="7" /></>,
+  mkt_agents: <><circle cx="12" cy="8" r="4" /><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" /><path d="M9 8l2 2 4-4" /></>,
+  mkt_calls: <><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></>,
+  mkt_customers: <><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  mkt_campaign: <><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1z" /><path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14" /></>,
+  mkt_dialer: <><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z" /><path d="M15 3a6 6 0 0 1 6 6M15 7a2 2 0 0 1 2 2" /></>,
   allocation: <><polyline points="17 1 21 5 17 9" /><path d="M3 11V9a4 4 0 0 1 4-4h14" /><polyline points="7 23 3 19 7 15" /><path d="M21 13v2a4 4 0 0 1-4 4H3" /></>,
 };
 

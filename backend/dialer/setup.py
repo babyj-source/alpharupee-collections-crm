@@ -6,7 +6,7 @@ cannot find is reported, and the Admin can type the id in by hand as before. Re-
 Smartflo under the same name is adopted, not created twice."""
 import re
 
-from accounts.models import User
+from accounts.models import Role, User
 from loans.workflow import DISPOSITIONS
 
 from django.conf import settings
@@ -195,14 +195,16 @@ def provision_outcomes(client):
     return {"list_id": list_id, "steps": steps, "mapped": mapped, "missing": missing}
 
 
-def caller_did_id(client):
-    """The id Smartflo uses for the outgoing number (campaigns take the id, not the number). SMARTFLO_CALLER_DID_ID wins if set;
-    otherwise the account's number list is searched for SMARTFLO_CALLER_ID."""
-    if settings.SMARTFLO_CALLER_DID_ID:
+def caller_did_id(client, number=""):
+    """The id Smartflo uses for the outgoing number (campaigns take the id, not the number). A campaign with a caller ID of its own (`number`,
+    Marketing's) looks that number up in the account's list. Otherwise SMARTFLO_CALLER_DID_ID wins if set, else the account's number list is
+    searched for SMARTFLO_CALLER_ID."""
+    number = "".join(c for c in str(number or "") if c.isdigit())
+    if not number and settings.SMARTFLO_CALLER_DID_ID:
         return str(settings.SMARTFLO_CALLER_DID_ID)
-    if not settings.SMARTFLO_CALLER_ID:
+    if not number and not settings.SMARTFLO_CALLER_ID:
         raise SetupError("The outgoing number is not set on the server (SMARTFLO_CALLER_ID). Ask IT to run set-smartflo.sh caller <number>.")
-    want = "".join(c for c in settings.SMARTFLO_CALLER_ID if c.isdigit())
+    want = number or "".join(c for c in settings.SMARTFLO_CALLER_ID if c.isdigit())
     items = [d for d in walk_dicts(client.list_my_numbers()) if d.get("id") not in (None, "") and ("did" in d or "alias" in d)]
     for d in items:
         for field in ("did", "alias", "name"):
@@ -210,7 +212,7 @@ def caller_did_id(client):
             if have and (have == want or have.endswith(want) or want.endswith(have) and len(have) >= 8):
                 return str(d["id"])
     shown = ", ".join(f"{d.get('did') or d.get('alias') or d.get('name')} (id {d['id']})" for d in items[:8]) or "none returned"
-    raise SetupError(f"The outgoing number {settings.SMARTFLO_CALLER_ID} was not found in Smartflo's number list. Numbers on the account: {shown}. "
+    raise SetupError(f"The outgoing number {number or settings.SMARTFLO_CALLER_ID} was not found in Smartflo's number list. Numbers on the account: {shown}. "
                      "If one of these is the right one, ask IT to run set-smartflo.sh did <id>.")
 
 
@@ -238,7 +240,9 @@ def provision_campaign(camp, client):
         out = provision_outcomes(client)
         dlist = out["list_id"]
         steps.extend(out["steps"])
-    profiles = {p.smartflo_email.strip().lower(): p for p in DialerProfile.objects.exclude(smartflo_email="") if User.objects.filter(pk=p.user_id, is_active=True).exists()}
+    roles = [Role.MKT_AGENT] if camp.team == "marketing" else [Role.AGENT, Role.HEAD, Role.ADMIN]    # each team's campaign carries only that team's agents
+    profiles = {p.smartflo_email.strip().lower(): p for p in DialerProfile.objects.exclude(smartflo_email="")
+                if User.objects.filter(pk=p.user_id, is_active=True, role__in=roles).exists()}
     agent_ids = sorted({int(d["id"]) for d in _smartflo_users(client) if str(d.get("login_id", "")).strip().lower() in profiles
                         and str(d.get("id", "")).isdigit()})
     if not agent_ids:
@@ -265,7 +269,7 @@ def provision_campaign(camp, client):
     if cid:
         steps.append("A Smartflo campaign with this name already exists; using it.")
     else:
-        body = campaign_body(camp, list_id, dlist, agent_ids, caller_did_id(client))
+        body = campaign_body(camp, list_id, dlist, agent_ids, caller_did_id(client, camp.caller_id))
         try:
             client.create_campaign(body)
         except SmartfloError as exc:
