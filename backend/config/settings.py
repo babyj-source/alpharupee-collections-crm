@@ -233,6 +233,10 @@ LMS_TENANT_CODE = env("LMS_TENANT_CODE", "NBFC1")
 LMS_SCHEMA = env("LMS_SCHEMA", "encorebootdb")
 LMS_QUERY_TIMEOUT_MS = int(env("LMS_QUERY_TIMEOUT_MS", "30000"))
 
+# ---- LOS (read-only MongoDB): abandoned applications for the Marketing campaigns. Empty = not connected.
+LOS_MONGO_URI = env("LOS_MONGO_URI", "")
+LOS_MONGO_DB = env("LOS_MONGO_DB", "")
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
