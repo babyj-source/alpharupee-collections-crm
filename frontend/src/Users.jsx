@@ -82,7 +82,7 @@ export default function Users({ me }) {
               <input placeholder="Full name" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
               <input placeholder="Mobile (10 digits, gets the OTP)" required inputMode="numeric" value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} />
               <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} aria-label="Role">
-                <option value="agent">Agent</option><option value="head">Head</option><option value="admin">Admin</option>
+                <option value="agent">Agent</option><option value="head">Head</option><option value="mkt_agent">Marketing Agent</option><option value="mkt_head">Marketing Head</option><option value="admin">Admin</option>
               </select>
               <button disabled={busy}>Create user</button>
             </div>
@@ -95,7 +95,7 @@ export default function Users({ me }) {
                 <input value={editing.name} required onChange={(e) => setEditing({ ...editing, name: e.target.value })} aria-label="Name" />
                 <input placeholder={`New mobile (now ${editing.mobile}), leave blank to keep`} inputMode="numeric" value={editing.mobile_new || ""} onChange={(e) => setEditing({ ...editing, mobile_new: e.target.value })} />
                 <select value={editing.role} disabled={editing.id === me.id} onChange={(e) => setEditing({ ...editing, role: e.target.value })} aria-label="Role">
-                  <option value="agent">Agent</option><option value="head">Head</option><option value="admin">Admin</option>
+                  <option value="agent">Agent</option><option value="head">Head</option><option value="mkt_agent">Marketing Agent</option><option value="mkt_head">Marketing Head</option><option value="admin">Admin</option>
                 </select>
                 <button disabled={busy}>Save</button>
                 <button type="button" className="ghost" onClick={() => setEditing(null)}>Cancel</button>

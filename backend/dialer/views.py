@@ -91,7 +91,7 @@ class PoolListView(APIView):
 
     def get(self, request):
         return Response({"enabled": enabled(), "in_window": in_window(),
-                         "pools": [_campaign_row(c, request.user) for c in Campaign.objects.all()]})
+                         "pools": [_campaign_row(c, request.user) for c in Campaign.objects.filter(team="collections")]})
 
 
 def route_ids(camp, user):
@@ -272,7 +272,7 @@ class SetupView(APIView):
         profiles = {p.user_id: p for p in DialerProfile.objects.all()}
         maps = {m.crm_code: m.smartflo_status_id for m in DispositionMap.objects.all()}
         codes = {m.crm_code: m.smartflo_code for m in DispositionMap.objects.all()}
-        agents = User.objects.filter(role=Role.AGENT, is_active=True).order_by("name")
+        agents = User.objects.filter(role__in=[Role.AGENT, Role.MKT_AGENT], is_active=True).order_by("name")
         return Response({
             "status": {"enabled": bool(settings.SMARTFLO_ENABLED), "token_set": bool(settings.SMARTFLO_API_TOKEN),
                        "caller_id_set": bool(settings.SMARTFLO_CALLER_ID), "outcome_list_id": smartflo_setup.outcome_list_id()},
@@ -327,7 +327,7 @@ class SmartfloRulesView(APIView):
     def post(self, request, key):
         if not enabled():
             return bad("Smartflo is switched off on this server, or no token is set.")
-        camps = (Campaign.objects.filter(Q(routes__isnull=False) | ~Q(smartflo_campaign_id="")).distinct() if key == "all"
+        camps = (Campaign.objects.filter(team="collections").filter(Q(routes__isnull=False) | ~Q(smartflo_campaign_id="")).distinct() if key == "all"
                  else [get_object_or_404(Campaign, key=key)])
         done, failed = [], []
         for camp in camps:
@@ -370,7 +370,7 @@ class CampaignUpdateView(APIView):
     permission_classes = [IsHead]
 
     def put(self, request, key):
-        camp = get_object_or_404(Campaign, key=key)
+        camp = get_object_or_404(Campaign, key=key, team="collections")
         ser = CampaignWriteSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
@@ -396,7 +396,7 @@ class CampaignUpdateView(APIView):
         return Response(_campaign_row(camp, request.user))
 
     def delete(self, request, key):
-        camp = get_object_or_404(Campaign, key=key)
+        camp = get_object_or_404(Campaign, key=key, team="collections")
         if not camp.custom:
             return bad("The built-in campaigns cannot be deleted. Switch them off instead.")
         try:
@@ -524,7 +524,7 @@ class SessionStartView(APIView):
         p = _profile(request.user)
         if not (p and p.smartflo_email):
             return bad("Your Smartflo login id is not set up yet. Ask the Admin to add it under Campaigns, Setup.")
-        camp = Campaign.objects.filter(key=d["campaign"]).first()
+        camp = Campaign.objects.filter(key=d["campaign"], team="collections").first()
         if camp is None:
             return bad("Unknown campaign.")
         if not camp.startable:
@@ -1219,7 +1219,7 @@ class LiveView(APIView):
         for lid, code in Activity.objects.filter(kind=Activity.Kind.DISPOSITION, created_at__gte=start, loan_id__in=all_loans).values_list("loan_id", "disposition"):
             outcomes[lid].add(code)
         camps = []
-        for c in Campaign.objects.all():
+        for c in Campaign.objects.filter(team="collections"):
             ids = pushed.get(c.pk, set())
             called = [l for l in ids if l in outcomes]
             camps.append({
@@ -1230,7 +1230,7 @@ class LiveView(APIView):
                 "paid": sum(1 for l in called if "paid_today" in outcomes[l]),
             })
         agents = []
-        sessions = DialerSession.objects.filter(ended_at__isnull=True, token_expires_at__gt=now).select_related("user", "campaign", "last_loan")
+        sessions = DialerSession.objects.filter(ended_at__isnull=True, token_expires_at__gt=now, campaign__team="collections").select_related("user", "campaign", "last_loan")
         calls_today = {u: n for u, n in Activity.objects.filter(kind=Activity.Kind.DISPOSITION, created_at__gte=start)
                        .values_list("user_id").annotate(n=Count("id"))}
         for s in sessions.order_by("started_at"):

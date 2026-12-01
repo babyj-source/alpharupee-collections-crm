@@ -113,6 +113,8 @@ class SendSmsView(APIView):
     """Send the right SMS for a loan. Agents can only do this for their own accounts and cannot choose the template or the link
     (the template follows days past due; the link is the CRM's own). Head and Admin may pick a template or give a link."""
 
+    allow_marketing = True   # Marketing sends payment links too (an agent only to the customer on the line)
+
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "sms"
 
@@ -123,7 +125,7 @@ class SendSmsView(APIView):
             return Response({"detail": "Give the loan id."}, status=status.HTTP_400_BAD_REQUEST)
         loan = get_object_or_404(scoped(request.user, grants=True), pk=loan_id)
         key = link = None
-        if request.user.is_head:
+        if request.user.sees_all_accounts:
             key = (request.data.get("template") or "").strip() or None
             link = (request.data.get("link") or "").strip() or None
         try:
@@ -140,6 +142,8 @@ class SendSmsView(APIView):
 class MessageLogView(APIView):
     """Messages sent for one loan, newest first (only loans the user may see)."""
 
+    allow_marketing = True   # Marketing sends payment links too (an agent only to the customer on the line)
+
     def get(self, request):
         try:
             loan_id = int(request.query_params.get("loan"))
@@ -152,6 +156,8 @@ class MessageLogView(APIView):
 
 class PreviewView(APIView):
     """The message an agent is about to send: which template and the exact text, or why it cannot go. Nothing is sent."""
+
+    allow_marketing = True   # Marketing sends payment links too (an agent only to the customer on the line)
 
     def get(self, request):
         try:
@@ -182,16 +188,20 @@ def _loan_arg(request, data=None):
 
 
 class WhatsappPreviewView(APIView):
+    allow_marketing = True   # Marketing sends payment links too (an agent only to the customer on the line)
+
     def get(self, request):
         loan = _loan_arg(request)
         if loan is None:
             return Response({"detail": "Give the loan id."}, status=status.HTTP_400_BAD_REQUEST)
         key = (request.query_params.get("template") or "").strip() or None
-        return Response(preview_whatsapp(loan, key if request.user.is_head else None))
+        return Response(preview_whatsapp(loan, key if request.user.sees_all_accounts else None))
 
 
 class WhatsappSendView(APIView):
     """Send an approved WhatsApp template for a loan. Agents cannot choose the template or the link (as with SMS)."""
+
+    allow_marketing = True   # Marketing sends payment links too (an agent only to the customer on the line)
 
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "whatsapp"
@@ -201,7 +211,7 @@ class WhatsappSendView(APIView):
         if loan is None:
             return Response({"detail": "Give the loan id."}, status=status.HTTP_400_BAD_REQUEST)
         key = link = None
-        if request.user.is_head:
+        if request.user.sees_all_accounts:
             key = (request.data.get("template") or "").strip() or None
             link = (request.data.get("link") or "").strip() or None
         try:

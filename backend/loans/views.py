@@ -39,7 +39,7 @@ def scoped(user, grants=False):
     qs = Loan.objects.select_related("assigned_agent").prefetch_related(
         "refs", Prefetch("ptps", queryset=Ptp.objects.filter(status=Ptp.State.OPEN), to_attr="open_ptps")
     )
-    if user.is_head:
+    if user.sees_all_accounts:
         return qs
     if grants:
         live = CallAccess.objects.filter(user=user, expires_at__gt=timezone.now()).values("loan_id")
@@ -112,10 +112,14 @@ class LoanDetailView(APIView):
 class RevealMobileView(APIView):
     """Full number only on request, only for loans the user may see, and every request is logged with whose number."""
 
+    allow_marketing = True   # the Marketing Head only (see post)
+
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "reveal"
 
     def post(self, request, pk):
+        if request.user.is_mkt_agent:
+            return Response({"detail": "Only the Marketing Head can see a full number."}, status=403)
         loan = get_object_or_404(scoped(request.user, grants=True), pk=pk)
         ser = RevealSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
