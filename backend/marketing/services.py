@@ -1,39 +1,44 @@
-"""Marketing's customer pool, its shared Smartflo list, and the numbers the Head's dashboards show."""
+"""Marketing's customers (LOS leads), its two campaigns and their Smartflo lists, and the numbers the Head's dashboards show."""
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 
 from django.conf import settings
-from django.db.models import Count, Q
+from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.utils import timezone
 
 from accounts.models import Role, User
-from dialer.models import Campaign, CampaignPush, DialAttempt, DialerSession, PushedLead
-from dialer.pools import campaign_loans, lead_pairs
-from dialer.smartflo import SmartfloError
-from loans.models import Loan
-from messaging.models import MessageLog, WhatsappMessage
-from payments.models import PaymentLink
+from dialer.models import Campaign, CampaignPush, DialAttempt, DialerSession
+from dialer.smartflo import SmartfloError, last10
 
-from .models import AgentStatus, MarketingCall
+from .models import CLOSED, AgentCampaign, AgentStatus, LeadAttempt, LeadPush, LosLead, MarketingCall
 
-KEY = "marketing"
-LABEL = "Marketing Overdue"
-ATTRIBUTION_DAYS = 3                       # a payment within this many days of a spoken call or a sent link is credited to Marketing (proposed rule)
-MAX_ATTEMPTS_PER_DAY = int(getattr(settings, "MARKETING_MAX_ATTEMPTS_PER_DAY", 3))   # across Collections and Marketing together
-LINK_CAP_PER_DAY = 2                       # payment links to one customer in a day, all teams (the messaging layer enforces it)
+MAX_ATTEMPTS_PER_DAY = int(getattr(settings, "MARKETING_MAX_ATTEMPTS_PER_DAY", 3))
 CHUNK = 500
 TEAM_ROLES = [Role.MKT_HEAD, Role.MKT_AGENT]
 
-# The campaign's customer rules. Marketing works every overdue customer: nothing is held back for a promise or call-back by default.
-DEFAULT_RULES = {"dpd_min": 1, "dpd_max": None, "min_overdue": 0, "product_code": "", "hold_promises": False, "hold_callbacks": False}
+# The two campaigns: LosLead.campaign value -> (dialler campaign key, label). The first keeps the key of the earlier single Marketing campaign,
+# so a Smartflo campaign already set up for it is reused.
+CAMPAIGNS = {"approved": ("marketing", "Marketing: approved, not completing"), "application": ("marketing_application", "Marketing: Push to Deal")}
+KEYS = [k for k in CAMPAIGNS]
+
+# Call order: the customer furthest along the journey first (the closest to finishing). Lower = earlier.
+ORDER = {"esign": 0, "mandate": 1, "bank": 2, "offer": 3, "details_done": 0, "details": 1, "selfie": 2, "aadhaar": 3, "pan": 4}
 
 
-def campaign():
-    """The one Marketing campaign (made the first time it is asked for)."""
-    c = Campaign.objects.filter(key=KEY).first()
+def campaign(key="approved"):
+    """The dialler campaign for one of the two Marketing campaigns (made the first time it is asked for)."""
+    ckey, label = CAMPAIGNS[key]
+    c = Campaign.objects.filter(key=ckey).first()
     if c is None:
-        c = Campaign.objects.create(key=KEY, team="marketing", custom=True, label=LABEL, rules=dict(DEFAULT_RULES), sort=900, active=False)
+        c = Campaign.objects.create(key=ckey, team="marketing", custom=True, label=label, rules={}, sort=900 + KEYS.index(key), active=False)
+    elif c.label != label:
+        c.label = label
+        c.save(update_fields=["label"])
     return c
+
+
+def campaigns():
+    return [(k, campaign(k)) for k in KEYS]
 
 
 def day_start(day=None):
@@ -50,43 +55,87 @@ def marketing_agents(active=True):
     return qs.filter(is_active=True) if active else qs
 
 
+# ------------------------------------------------------------------------------------------------ who works which campaign
+def assigned_key(user):
+    row = AgentCampaign.objects.filter(agent=user).first()
+    return row.campaign if row else None
+
+
+def assignments():
+    return {a.agent_id: a.campaign for a in AgentCampaign.objects.all()}
+
+
 # ------------------------------------------------------------------------------------------------ the pool
-def pool(camp, now=None):
-    """Customers the Marketing campaign may ring right now: the campaign's rules, minus anybody already rung the most times a day allows
-    (counted over both teams), anybody spoken to today by either team, and anybody Marketing has already dealt with today or found to be a
-    wrong number this week."""
+def order_by_journey(qs):
+    """Furthest in the journey first; within a step the most recently active first."""
+    rank = Case(*[When(reason=r, then=Value(i)) for r, i in ORDER.items()], default=Value(9), output_field=IntegerField())
+    return qs.annotate(_rank=rank).order_by("_rank", "-last_activity", "id")
+
+
+def callbacks_due(now):
+    """lead id -> the time of the latest call-back the customer asked for today that has now come."""
+    out = {}
+    for c in MarketingCall.objects.filter(outcome="call_back", callback_at__gte=day_start(timezone.localtime(now).date()), callback_at__lte=now).order_by("callback_at"):
+        out[c.lead_id] = c.callback_at
+    return out
+
+
+def pool(key, now=None):
+    """Leads this campaign may ring right now: still in the pool, minus anybody already rung the most times a day allows, anybody spoken to or
+    dealt with today, anybody who asked for a call-back later than now, and anybody who said no, was a wrong number or took a loan elsewhere
+    within the recent window. Ordered furthest in the journey first."""
     now = now or timezone.now()
     start = day_start(timezone.localtime(now).date())
-    qs = campaign_loans(camp, now)
-    today = DialAttempt.objects.filter(started_at__gte=start)
-    over_cap = today.values("loan_id").annotate(n=Count("id")).filter(n__gte=MAX_ATTEMPTS_PER_DAY).values("loan_id")
-    talked = today.filter(connected_at__isnull=False).values("loan_id")
-    done = MarketingCall.objects.filter(called_at__gte=start).exclude(outcome="no_answer").values("loan_id")
-    wrong = MarketingCall.objects.filter(outcome="wrong_number", called_at__gte=start - timedelta(days=7)).values("loan_id")
-    return qs.exclude(pk__in=over_cap).exclude(pk__in=talked).exclude(pk__in=done).exclude(pk__in=wrong)
+    today = LeadAttempt.objects.filter(attempt__started_at__gte=start)
+    over_cap = today.values("lead_id").annotate(n=Count("id")).filter(n__gte=MAX_ATTEMPTS_PER_DAY).values("lead_id")
+    talked = today.filter(attempt__connected_at__isnull=False).values("lead_id")
+    done = MarketingCall.objects.filter(called_at__gte=start).exclude(outcome__in=["no_answer", "call_back"]).values("lead_id")
+    closed = MarketingCall.objects.filter(outcome__in=CLOSED, called_at__gte=now - timedelta(days=settings.LOS_RECENT_DAYS)).values("lead_id")
+    later = MarketingCall.objects.filter(outcome="call_back", callback_at__gt=now).values("lead_id")
+    due = list(callbacks_due(now))        # a customer who asked to be rung later today and whose time has come is back in, however often they were rung
+    qs = LosLead.objects.filter(campaign=key, in_pool=True).exclude(pk__in=done).exclude(pk__in=closed).exclude(pk__in=later)
+    qs = qs.filter((~Q(pk__in=over_cap) & ~Q(pk__in=talked)) | Q(pk__in=due))
+    return order_by_journey(qs)
 
 
-def push_pool(camp, client, by=None):
-    """Send today's pool to the campaign's one shared Smartflo list, skipping customers already sent today. Longest overdue first.
-    Returns (sent, total, error). Stops at the first Smartflo error; what was sent stays recorded."""
-    today = timezone.localdate()
-    done = PushedLead.objects.filter(campaign=camp, pushed_on=today).values("loan_id")
-    pairs = lead_pairs(pool(camp).exclude(pk__in=done))
+def match_lead(number, key):
+    """The lead a live call's number belongs to, in this campaign (the latest application if the customer has several)."""
+    n = last10(number)
+    if not n:
+        return None
+    return LosLead.objects.filter(campaign=key, mobile="91" + n).order_by("-in_pool", "-last_activity").first()
+
+
+def lead_row(lead):
+    return {"field_0": lead.mobile[2:] if lead.mobile.startswith("91") else lead.mobile, "field_1": (lead.name or "")[:60], "field_2": lead.application_id}
+
+
+def push_pool(key, client, by=None, now=None):
+    """Send the campaign's pool to its Smartflo list, furthest in the journey first, skipping leads already sent today (unless the customer's
+    call-back time has come since). Returns (sent, total, error). Stops at the first Smartflo error; what was sent stays recorded."""
+    now = now or timezone.now()
+    camp = campaign(key)
+    today = timezone.localtime(now).date()
+    last = {}
+    for lead_id, at in LeadPush.objects.filter(campaign=camp, pushed_on=today).values_list("lead_id", "pushed_at"):
+        last[lead_id] = max(at, last.get(lead_id, at))
+    due = callbacks_due(now)
+    leads = [l for l in pool(key, now) if l.pk not in last or (l.pk in due and due[l.pk] > last[l.pk])]
     sent, error = 0, ""
     try:
-        for i in range(0, len(pairs), CHUNK):
-            chunk = pairs[i:i + CHUNK]
-            client.bulk_add_leads(camp.smartflo_list_id, [row for _pk, row in chunk])
-            PushedLead.objects.bulk_create([PushedLead(campaign=camp, loan_id=pk, pushed_on=today, user=None) for pk, _row in chunk], ignore_conflicts=True)
+        for i in range(0, len(leads), CHUNK):
+            chunk = leads[i:i + CHUNK]
+            client.bulk_add_leads(camp.smartflo_list_id, [lead_row(l) for l in chunk])
+            LeadPush.objects.bulk_create([LeadPush(campaign=camp, lead=l, pushed_on=today, pushed_at=now) for l in chunk])
             sent += len(chunk)
     except SmartfloError as exc:
         error = str(exc)[:200]
-    if pairs:
+    if leads:
         CampaignPush.objects.create(campaign=camp, by=by, leads=sent, ok=not error, error=error)
     if sent:
         camp.last_pushed_at, camp.last_pushed_count = timezone.now(), sent
         camp.save(update_fields=["last_pushed_at", "last_pushed_count"])
-    return sent, len(pairs), error
+    return sent, len(leads), error
 
 
 # ------------------------------------------------------------------------------------------------ periods
@@ -113,40 +162,6 @@ def _marketing_attempts(start, end):
     return DialAttempt.objects.filter(session__campaign__team="marketing", started_at__gte=start, started_at__lte=end).select_related("session")
 
 
-def _message_rows(start, end):
-    """(loan id, sender id, when) for each message Marketing sent in the range: SMS and WhatsApp templates that went out."""
-    sms = MessageLog.objects.filter(sent_by__role__in=TEAM_ROLES, state="sent", created_at__gte=start, created_at__lte=end)
-    wa = WhatsappMessage.objects.filter(sent_by__role__in=TEAM_ROLES, direction="out", created_at__gte=start, created_at__lte=end).exclude(state="failed")
-    rows = [(m.loan_id, m.sent_by_id, m.created_at, "sms") for m in sms]
-    rows += [(m.loan_id, m.sent_by_id, m.created_at, "whatsapp") for m in wa if m.loan_id]
-    return rows
-
-
-def attributed_payments(start, end):
-    """Payments in the range that Marketing may take credit for: a paid link whose customer was spoken to by Marketing, or sent a Marketing
-    link, in the ATTRIBUTION_DAYS before the payment. Credited to the agent with the latest such touch. Returns
-    [{"loan": id, "agent": id, "amount": Decimal, "via": "call" | "link", "paid_at": dt}]."""
-    paid = list(PaymentLink.objects.filter(state="paid", paid_at__gte=start, paid_at__lte=end))
-    if not paid:
-        return []
-    window = timedelta(days=ATTRIBUTION_DAYS)
-    loans = {p.loan_id for p in paid}
-    earliest = min(p.paid_at for p in paid) - window
-    touches = defaultdict(list)       # loan -> [(when, agent, via)]
-    for c in MarketingCall.objects.filter(loan_id__in=loans, called_at__gte=earliest, outcome__in=["promise", "paid_today", "link_requested", "call_back", "refuses", "dispute", "not_interested"]):
-        touches[c.loan_id].append((c.called_at, c.agent_id, "call"))
-    for loan_id, agent_id, when, _ch in _message_rows(earliest, end):
-        if loan_id in loans:
-            touches[loan_id].append((when, agent_id, "link"))
-    out = []
-    for p in paid:
-        hits = [t for t in touches.get(p.loan_id, []) if p.paid_at - window <= t[0] <= p.paid_at]
-        if hits:
-            when, agent_id, via = max(hits, key=lambda t: t[0])
-            out.append({"loan": p.loan_id, "agent": agent_id, "amount": p.amount, "via": via, "paid_at": p.paid_at})
-    return out
-
-
 def _available_seconds(start, end, now):
     """agent id -> {"available": s, "break": s} from the status rows overlapping the range."""
     out = defaultdict(lambda: {"available": 0, "break": 0})
@@ -160,8 +175,8 @@ def _available_seconds(start, end, now):
 def agent_numbers(start, end, now=None):
     """Per-agent numbers for the range, keyed by agent id. Every number can be traced to rows the drill-down screens list."""
     now = now or timezone.now()
-    nums = defaultdict(lambda: {"dials": 0, "connected": 0, "talk_seconds": 0, "promises": 0, "promise_amount": 0, "links": 0, "paid_links": 0,
-                                "recovered": 0, "available_seconds": 0, "break_seconds": 0, "outcomes": 0})
+    nums = defaultdict(lambda: {"dials": 0, "connected": 0, "talk_seconds": 0, "spoken": 0, "will_complete": 0, "call_backs": 0, "needs_help": 0,
+                                "not_interested": 0, "available_seconds": 0, "break_seconds": 0, "outcomes": 0})
     for att in _marketing_attempts(start, end):
         n = nums[att.session.user_id]
         n["dials"] += 1
@@ -171,18 +186,16 @@ def agent_numbers(start, end, now=None):
     for c in MarketingCall.objects.filter(called_at__gte=start, called_at__lte=end):
         n = nums[c.agent_id]
         n["outcomes"] += 1
-        if c.outcome == "promise":
-            n["promises"] += 1
-            n["promise_amount"] += float(c.promise_amount or 0)
-    sent_to = defaultdict(set)
-    for loan_id, agent_id, _when, _ch in _message_rows(start, end):
-        nums[agent_id]["links"] += 1
-        sent_to[agent_id].add(loan_id)
-    for p in attributed_payments(start, end):
-        n = nums[p["agent"]]
-        n["recovered"] += float(p["amount"])
-        if p["via"] == "link":
-            n["paid_links"] += 1
+        if c.spoken:
+            n["spoken"] += 1
+        if c.outcome == "will_complete":
+            n["will_complete"] += 1
+        elif c.outcome == "call_back":
+            n["call_backs"] += 1
+        elif c.outcome == "needs_help":
+            n["needs_help"] += 1
+        elif c.outcome == "not_interested":
+            n["not_interested"] += 1
     for agent_id, secs in _available_seconds(start, end, now).items():
         nums[agent_id]["available_seconds"] = secs["available"]
         nums[agent_id]["break_seconds"] = secs["break"]
@@ -195,35 +208,27 @@ def totals(nums):
         for k, v in n.items():
             t[k] += v
     t["connect_rate"] = round(100 * t["connected"] / t["dials"]) if t["dials"] else 0
-    t["link_to_paid"] = round(100 * t["paid_links"] / t["links"]) if t["links"] else 0
     t["avg_talk"] = int(t["talk_seconds"] / t["connected"]) if t["connected"] else 0
     return dict(t)
 
 
 def trend(days=14, now=None):
-    """Per day for the last `days` days: dials, connected, promises, links, recovered."""
+    """Per day for the last `days` days: dials, connected, spoken to, will complete."""
     now = now or timezone.now()
     today = timezone.localtime(now).date()
     first = today - timedelta(days=days - 1)
     start = day_start(first)
-    rows = {first + timedelta(days=i): {"dials": 0, "connected": 0, "promises": 0, "links": 0, "recovered": 0.0} for i in range(days)}
+    rows = {first + timedelta(days=i): {"dials": 0, "connected": 0, "spoken": 0, "will_complete": 0} for i in range(days)}
     for att in _marketing_attempts(start, now):
         d = timezone.localtime(att.started_at).date()
         if d in rows:
             rows[d]["dials"] += 1
             rows[d]["connected"] += 1 if att.connected_at else 0
-    for c in MarketingCall.objects.filter(called_at__gte=start, outcome="promise"):
+    for c in MarketingCall.objects.filter(called_at__gte=start):
         d = timezone.localtime(c.called_at).date()
         if d in rows:
-            rows[d]["promises"] += 1
-    for _loan, _agent, when, _ch in _message_rows(start, now):
-        d = timezone.localtime(when).date()
-        if d in rows:
-            rows[d]["links"] += 1
-    for p in attributed_payments(start, now):
-        d = timezone.localtime(p["paid_at"]).date()
-        if d in rows:
-            rows[d]["recovered"] += float(p["amount"])
+            rows[d]["spoken"] += 1 if c.spoken else 0
+            rows[d]["will_complete"] += 1 if c.outcome == "will_complete" else 0
     return [{"date": d, **v} for d, v in sorted(rows.items())]
 
 
@@ -231,15 +236,21 @@ def trend(days=14, now=None):
 IDLE_SECONDS = 30
 
 
+def current_lead(session):
+    """The lead on this session's latest call that has not ended, else its latest call."""
+    link = LeadAttempt.objects.filter(attempt__session=session).select_related("lead").order_by("-attempt__started_at", "-id").first()
+    return link.lead if link else None
+
+
 def live_board(now=None):
-    """Every active Marketing agent: offline, on a break, on a call or free, with the customer on the line. Built from what the CRM already
-    holds (sessions and the agents' screens), so it makes no call to Smartflo."""
+    """Every active Marketing agent: offline, on a break, on a call or free, with their campaign and the lead on the line. Built from what the
+    CRM already holds (sessions and the agents' screens), so it makes no call to Smartflo."""
     now = now or timezone.now()
-    sessions = {s.user_id: s for s in DialerSession.objects.filter(campaign__team="marketing", ended_at__isnull=True, token_expires_at__gt=now)
-                .select_related("last_loan")}
+    sessions = {s.user_id: s for s in DialerSession.objects.filter(campaign__team="marketing", ended_at__isnull=True, token_expires_at__gt=now)}
     start = day_start()
     todays = {a: n for a, n in DialAttempt.objects.filter(session__campaign__team="marketing", started_at__gte=start)
               .values_list("session__user_id").annotate(n=Count("id"))}
+    assign = assignments()
     rows = []
     for u in marketing_agents().order_by("name"):
         s = sessions.get(u.pk)
@@ -250,8 +261,7 @@ def live_board(now=None):
         else:
             seen = bool(s.last_seen_at and (now - s.last_seen_at).total_seconds() <= IDLE_SECONDS)
             state = "on_call" if (seen and s.on_call) else "available" if seen else "idle"
-        on = state == "on_call" and s.last_loan
-        rows.append({"id": u.pk, "name": u.name, "state": state, "since": (s.paused_at or s.started_at) if s else None,
-                     "account_id": s.last_loan.account_id if on else "", "borrower_name": s.last_loan.borrower_name if on else "",
-                     "dials_today": todays.get(u.pk, 0)})
+        lead = current_lead(s) if state == "on_call" else None
+        rows.append({"id": u.pk, "name": u.name, "state": state, "campaign": assign.get(u.pk, ""), "since": (s.paused_at or s.started_at) if s else None,
+                     "application_id": lead.application_id if lead else "", "customer_name": lead.name if lead else "", "dials_today": todays.get(u.pk, 0)})
     return rows

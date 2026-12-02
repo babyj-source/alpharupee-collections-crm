@@ -22,7 +22,7 @@ import Audit from "./Audit.jsx";
 import Weights from "./Weights.jsx";
 import Script from "./Script.jsx";
 import MarketingAgent from "./MarketingAgent.jsx";
-import { MktAgents, MktCalls, MktCampaign, MktCustomers, MktOverview } from "./MarketingHead.jsx";
+import { MktAgents, MktCalls, MktCampaign, MktLeads, MktOverview } from "./MarketingHead.jsx";
 import { isMarketing } from "./marketing.js";
 
 export default function App() {
@@ -53,12 +53,12 @@ export default function App() {
   const head = isHead(user);
   const mkt = isMarketing(user);
   const tabs = user.role === "mkt_head"
-    ? [["mkt_overview", "Dashboard"], ["mkt_agents", "Agents and performance"], ["mkt_calls", "Calling MIS"], ["mkt_customers", "Overdue customers"], ["mkt_campaign", "Campaign"]]
+    ? [["mkt_overview", "Dashboard"], ["mkt_agents", "Agents and performance"], ["mkt_calls", "Calling MIS"], ["mkt_customers", "Abandoned applications"], ["mkt_campaign", "Campaigns"]]
     : user.role === "mkt_agent"
     ? [["mkt_dialer", "Calling"]]
     : head
     ? [["dashboard", "Dashboard"], ["priority", "Priority list"], ["loans", "All accounts"], ["callbacks", "Call-backs"], ["chats", "WhatsApp chats"], ["payments", "Payments"], ["ptps", "Promises"], ["allocation", "Allocation"], ["campaigns", "Campaigns"], ["scorecard", "Agent scorecard"], ["calllog", "Call log"], ["messages", "Messages"], ["mis", "MIS"], ["script", "Call script"],
-       ...(user.role === "admin" ? [["mkt_overview", "Marketing dashboard"], ["mkt_campaign", "Marketing campaign"], ["users", "Users and roles"], ["audit", "Audit log"], ["weights", "Priority points"]] : [])]
+       ...(user.role === "admin" ? [["mkt_overview", "Marketing dashboard"], ["mkt_campaign", "Marketing campaigns"], ["users", "Users and roles"], ["audit", "Audit log"], ["weights", "Priority points"]] : [])]
     : [["dashboard", "My summary"], ["priority", "Priority list"], ["dialer", "Campaigns"], ["loans", "My worklist"], ["customers", "My customers"], ["callbacks", "Call-backs"], ["chats", "WhatsApp chats"], ["payments", "Payments"], ["ptps", "Promises"], ["myperf", "My performance"], ["script", "Call script"]];
 
   const effectiveTab = mkt && !tab.startsWith("mkt_") ? (user.role === "mkt_head" ? "mkt_overview" : "mkt_dialer") : tab;
@@ -96,7 +96,7 @@ export default function App() {
         {effectiveTab === "mkt_overview" && <MktOverview go={pick} />}
         {effectiveTab === "mkt_agents" && <MktAgents />}
         {effectiveTab === "mkt_calls" && <MktCalls />}
-        {effectiveTab === "mkt_customers" && <MktCustomers />}
+        {effectiveTab === "mkt_customers" && <MktLeads />}
         {effectiveTab === "mkt_campaign" && <MktCampaign user={user} />}
         {effectiveTab === "mkt_dialer" && <MarketingAgent />}
         {!mkt && tab === "dashboard" && <Dashboard user={user} />}

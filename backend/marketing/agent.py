@@ -1,9 +1,9 @@
-"""The Marketing agent's calling screen: sign in to the one Marketing campaign in Smartflo, take whichever customer the shared list gives
-next, save the outcome. Uses the same Smartflo plumbing as the Collections dialler, but nothing here touches a loan's Collections fields."""
+"""The Marketing agent's calling screen: sign in to the campaign the Marketing Head put the agent on (Smartflo shares that campaign's list among
+its agents), take whichever customer comes next, save the outcome. Uses the same Smartflo plumbing as the Collections dialler, but nothing
+here touches a loan or any Collections field."""
 from datetime import timedelta
 
 from django.core.cache import cache
-from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.response import Response
@@ -15,18 +15,17 @@ from accounts.permissions import IsMarketing
 from dialer import views as dv
 from dialer.models import PAUSE_LABELS, PAUSE_REASONS, DialAttempt, DialerPause, DialerSession
 from dialer.smartflo import SmartfloError, call_phase
-from loans.models import CallAccess
-from loans.views import scoped
-from loans.workflow import CALL_END_HOUR, CALL_START_HOUR, PTP_MAX_DAYS
+from loans.workflow import CALL_END_HOUR, CALL_START_HOUR
 
 from . import services
-from .models import SPOKEN, AgentStatus, MarketingCall, Outcome
-from .serializers import CustomerSerializer, OutcomeSerializer, call_row
+from .models import AgentStatus, LeadAttempt, LosLead, MarketingCall, Outcome, TargetSetting
+from .serializers import OutcomeSerializer, call_row, lead_data
 
 AUTO_NOANSWER_SECONDS = dv.AUTO_NOANSWER_SECONDS
-# The Smartflo call outcome each Marketing outcome is reported as (the Collections outcome list is what Smartflo holds).
-SMARTFLO_CODE = {"promise": "ptp_given", "paid_today": "paid_today", "link_requested": "will_pay_no_date", "call_back": "call_back_later",
-                 "refuses": "refuses", "dispute": "dispute", "wrong_number": "wrong_number", "not_interested": "refuses", "no_answer": "no_answer"}
+# The Smartflo call outcome each Marketing outcome is reported as (the Collections outcome list is what Smartflo holds). The CRM keeps the real one.
+SMARTFLO_CODE = {"will_complete": "will_pay_no_date", "call_back": "call_back_later", "needs_help": "call_back_later", "not_interested": "refuses",
+                 "took_loan": "refuses", "wrong_number": "wrong_number", "no_answer": "no_answer"}
+KEY_OF = {services.CAMPAIGNS[k][0]: k for k in services.CAMPAIGNS}       # dialler campaign key -> "approved" / "application"
 
 
 class AgentView(APIView):
@@ -49,13 +48,15 @@ def _open_status(user, state, reason=""):
 
 
 class StatusView(AgentView):
-    """Before starting: is the dialler on, is the campaign running, is this agent set up in Smartflo, is it calling hours."""
+    """Before starting: is the dialler on, which campaign is this agent on and is it running, is this agent set up in Smartflo, is it calling hours."""
 
     def get(self, request):
         p = dv._profile(request.user)
-        camp = services.campaign()
+        key = services.assigned_key(request.user)
+        camp = services.campaign(key) if key else None
         return Response({"enabled": dv.enabled(), "in_window": dv.in_window(), "window": f"{CALL_START_HOUR:02d}:00-{CALL_END_HOUR:02d}:00",
-                         "agent_ready": bool(p and p.smartflo_email), "campaign": {"label": camp.label, "running": bool(camp.active and camp.configured)},
+                         "agent_ready": bool(p and p.smartflo_email),
+                         "campaign": ({"key": key, "label": camp.label, "running": bool(camp.active and camp.configured)} if camp else None),
                          "break_reasons": [{"key": k, "label": v} for k, v in PAUSE_REASONS],
                          "outcomes": [{"key": k, "label": v} for k, v in Outcome.choices if k != "no_answer"]})
 
@@ -77,9 +78,12 @@ class StartView(AgentView):
         p = dv._profile(request.user)
         if not (p and p.smartflo_email):
             return dv.bad("Your Smartflo login id is not set up yet. Ask the Admin to add it.")
-        camp = services.campaign()
+        key = services.assigned_key(request.user)
+        if not key:
+            return dv.bad("Your Marketing Head has not put you on a campaign yet. Ask them.")
+        camp = services.campaign(key)
         if not (camp.active and camp.configured):
-            return dv.bad("The Marketing campaign is not running. Ask your Marketing Head.")
+            return dv.bad("Your campaign is not running. Ask your Marketing Head.")
         client = dv.get_client()
         old, _expired = dv.current_session(request.user)
         if old:
@@ -118,7 +122,7 @@ class StartView(AgentView):
         audit(request, "mkt_dialer_started", user=request.user, object_type="campaign", object_id=camp.pk)
         push = {"sent": 0, "total": 0, "error": ""}
         if not camp.pushes.filter(created_at__gte=services.day_start()).exists():     # the first agent in puts the day's list in
-            sent, total, error = services.push_pool(camp, client, by=request.user)
+            sent, total, error = services.push_pool(key, client, by=request.user)
             push = {"sent": sent, "total": total, "error": error}
         return Response({"active": True, "expires_at": s.token_expires_at, "left": left, "push": push})
 
@@ -189,15 +193,19 @@ class BackView(AgentView):
 
 # ------------------------------------------------------------------------------------------------ the live poll
 def _track(s, calls, now, reliable):
-    """Remember each call Smartflo makes for this session and when it connected and ended. A call that ended unanswered, or that the customer cut
-    within AUTO_NOANSWER_SECONDS of answering, is logged as 'No answer' by itself, and Smartflo is told, so the agent is not held up."""
+    """Remember each call Smartflo makes for this session (and which lead it was to) and when it connected and ended. A call that ended
+    unanswered, or that the customer cut within AUTO_NOANSWER_SECONDS of answering, is logged as 'No answer' by itself, and Smartflo is told,
+    so the agent is not held up."""
+    key = KEY_OF.get(s.campaign.key)
     live_ids = set()
     for c in calls:
         live_ids.add(c["id"])
         phase = call_phase(c["state"])
-        matches = dv._match(c["number"])
-        loan = max(matches, key=lambda l: l.overdue_amount) if matches else None
-        att, _ = DialAttempt.objects.get_or_create(session=s, call_id=c["id"], defaults={"loan": loan, "started_at": now, "state": phase})
+        att, created = DialAttempt.objects.get_or_create(session=s, call_id=c["id"], defaults={"started_at": now, "state": phase})
+        if created or not hasattr(att, "lead_link"):
+            lead = services.match_lead(c["number"], key) if key else None
+            if lead:
+                LeadAttempt.objects.get_or_create(attempt=att, defaults={"lead": lead})
         if att.state == "ended":
             att.state, att.ended_at = phase, None
         if phase == "connected":
@@ -207,7 +215,7 @@ def _track(s, calls, now, reliable):
         att.save()
     if not reliable:
         return
-    for att in DialAttempt.objects.filter(session=s).exclude(state="ended").exclude(call_id__in=live_ids).select_related("loan"):
+    for att in DialAttempt.objects.filter(session=s).exclude(state="ended").exclude(call_id__in=live_ids):
         att.state, att.ended_at = "ended", now
         att.save(update_fields=["state", "ended_at"])
         if att.connected_at is None:
@@ -224,13 +232,19 @@ def _track(s, calls, now, reliable):
             dv._release(s, SMARTFLO_CODE["no_answer"], att)
 
 
+def _lead_of(att):
+    link = LeadAttempt.objects.filter(attempt=att).select_related("lead").first()
+    return link.lead if link else None
+
+
 def _auto_no_answer(s, att, reason):
     """Log 'No answer' for a call nobody spoke on, once, unless the agent already saved an outcome for it."""
-    if att.loan is None or att.outcome_sent or MarketingCall.objects.filter(attempt=att).exists():
+    lead = _lead_of(att)
+    if lead is None or att.outcome_sent or MarketingCall.objects.filter(attempt=att).exists():
         return False
-    MarketingCall.objects.create(agent=s.user, loan=att.loan, attempt=att, outcome="no_answer", note=f"Automatic: {reason}"[:300], called_at=att.started_at,
+    MarketingCall.objects.create(agent=s.user, lead=lead, attempt=att, outcome="no_answer", note=f"Automatic: {reason}"[:300], called_at=att.started_at,
                                  talk_seconds=int(((att.last_seen_at or att.started_at) - att.connected_at).total_seconds()) if att.connected_at else 0)
-    audit(None, "mkt_outcome_auto", user=s.user, object_type="loan", object_id=att.loan_id, detail=f"no_answer: {reason}"[:200])
+    audit(None, "mkt_outcome_auto", user=s.user, object_type="los_lead", object_id=lead.pk, detail=f"no_answer: {reason}"[:200])
     return True
 
 
@@ -242,8 +256,8 @@ def _retry_release(s):
             dv._release(s, SMARTFLO_CODE.get(att.marketing_call.outcome, "no_answer"), att)
 
 
-def _history(loan, limit=8):
-    return [call_row(c) for c in MarketingCall.objects.filter(loan=loan).select_related("agent", "loan")[:limit]]
+def _history(lead, limit=8):
+    return [call_row(c) for c in MarketingCall.objects.filter(lead=lead).select_related("agent", "lead")[:limit]]
 
 
 class SessionView(AgentView):
@@ -267,34 +281,30 @@ class SessionView(AgentView):
         s.save(update_fields=["last_seen_at", "on_call"])
         if calls:
             call = calls[0]
-            matches = dv._match(call["number"])
             if call["id"] != s.last_unique_id:
-                best = max(matches, key=lambda l: l.overdue_amount) if matches else None
-                s.last_unique_id, s.last_loan, s.released = call["id"], best, False
-                s.save(update_fields=["last_unique_id", "last_loan", "released"])
-                dv._grant(request.user, matches)
+                s.last_unique_id, s.released = call["id"], False
+                s.save(update_fields=["last_unique_id", "released"])
             out["call"] = {"state": call["state"], "phase": call_phase(call["state"]), "seconds": call["seconds"]}
         _track(s, calls, now, reliable=not warning)
         _retry_release(s)
         s.refresh_from_db(fields=["released"])
         out["awaiting_outcome"] = bool(s.last_unique_id and not s.released)
-        if s.last_loan_id and (out["call"] or out["awaiting_outcome"]):
-            loan = scoped(request.user, grants=True).filter(pk=s.last_loan_id).first()
-            if loan:
-                out["current"] = {**CustomerSerializer(loan).data, "history": _history(loan)}
+        if out["call"] or out["awaiting_outcome"]:
+            lead = _lead_of(DialAttempt.objects.filter(session=s, call_id=s.last_unique_id).first()) if s.last_unique_id else None
+            if lead:
+                out["current"] = {**lead_data(lead), "history": _history(lead)}
         out["stats"] = my_numbers(request.user, now)
-        out["calls"] = [call_row(c) for c in MarketingCall.objects.filter(agent=request.user, called_at__gte=services.day_start()).select_related("agent", "loan")[:15]]
+        out["calls"] = [call_row(c) for c in MarketingCall.objects.filter(agent=request.user, called_at__gte=services.day_start()).select_related("agent", "lead")[:15]]
         return Response(out)
 
 
 def my_numbers(user, now=None):
     now = now or timezone.now()
     n = services.agent_numbers(services.day_start(), now, now).get(user.pk, {})
-    from .models import TargetSetting
     t = TargetSetting.objects.filter(agent=user).first()
-    return {"dials": n.get("dials", 0), "connected": n.get("connected", 0), "promises": n.get("promises", 0), "links": n.get("links", 0),
-            "recovered": n.get("recovered", 0), "talk_seconds": n.get("talk_seconds", 0),
-            "target_dials": t.dials if t else 40, "target_recovered": float(t.recovered) if t else 8000.0}
+    return {"dials": n.get("dials", 0), "connected": n.get("connected", 0), "spoken": n.get("spoken", 0), "will_complete": n.get("will_complete", 0),
+            "call_backs": n.get("call_backs", 0), "talk_seconds": n.get("talk_seconds", 0),
+            "target_dials": t.dials if t else 40, "target_talks": t.talks if t else 15}
 
 
 class OutcomeView(AgentView):
@@ -304,30 +314,25 @@ class OutcomeView(AgentView):
         ser = OutcomeSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
-        loan = scoped(request.user, grants=True).filter(pk=d["loan"]).first()
-        if loan is None:
-            return dv.bad("That customer is not on your line.", 404)
-        if d["outcome"] == "promise":
-            today = timezone.localdate()
-            if not d.get("promise_date") or d.get("promise_amount") is None:
-                return dv.bad("A promise needs a date and an amount.")
-            if d["promise_date"] < today or d["promise_date"] > today + timedelta(days=PTP_MAX_DAYS):
-                return dv.bad(f"The promised date must be within the next {PTP_MAX_DAYS} days.")
+        lead = LosLead.objects.filter(pk=d["lead"]).first()
         s, _ = dv.current_session(request.user)
-        att = dv._pending_attempt(s, loan.pk) if s else None
+        mine = LeadAttempt.objects.filter(lead=lead, attempt__session__user=request.user, attempt__started_at__gte=services.day_start()) if lead else None
+        if lead is None or not mine.exists():
+            return dv.bad("That customer is not on your line.", 404)
+        att = (DialAttempt.objects.filter(session=s, lead_link__lead=lead, connected_at__isnull=False, outcome_sent=False).order_by("-started_at", "-id").first()
+               if s else None)
         if att is None and s:
-            att = DialAttempt.objects.filter(session=s, loan=loan, connected_at__isnull=False, marketing_call=None).order_by("-started_at").first()
+            att = DialAttempt.objects.filter(session=s, lead_link__lead=lead, connected_at__isnull=False).order_by("-started_at", "-id").first()
         now = timezone.now()
         talk = int(((att.ended_at or att.last_seen_at or now) - att.connected_at).total_seconds()) if att and att.connected_at else 0
-        fields = {"agent": request.user, "loan": loan, "outcome": d["outcome"], "note": d["note"].strip(),
-                  "promise_date": d.get("promise_date") if d["outcome"] == "promise" else None,
-                  "promise_amount": d.get("promise_amount") if d["outcome"] == "promise" else None}
+        fields = {"agent": request.user, "lead": lead, "outcome": d["outcome"], "note": d["note"].strip(),
+                  "callback_at": d.get("callback_at") if d["outcome"] == "call_back" else None}
         if att is not None and MarketingCall.objects.filter(attempt=att).exists():
             MarketingCall.objects.filter(attempt=att).update(**fields)
             call = MarketingCall.objects.get(attempt=att)
         else:
             call = MarketingCall.objects.create(attempt=att, called_at=att.started_at if att else now, talk_seconds=talk, **fields)
-        audit(request, "mkt_outcome_saved", user=request.user, object_type="loan", object_id=loan.pk, detail=d["outcome"])
+        audit(request, "mkt_outcome_saved", user=request.user, object_type="los_lead", object_id=lead.pk, detail=d["outcome"])
         released, warning = True, ""
         if s:
             code = SMARTFLO_CODE[d["outcome"]]
@@ -335,6 +340,6 @@ class OutcomeView(AgentView):
                 released, warning = False, "Outcome saved. Smartflo will be told as soon as the call ends."
             elif att:
                 released, warning = dv._release(s, code, att)
-            elif s.last_unique_id and not s.released and s.last_loan_id in (None, loan.pk):
+            elif s.last_unique_id and not s.released:
                 released, warning = dv._release(s, code)
         return Response({"call": call_row(call), "released": released, "warning": warning})

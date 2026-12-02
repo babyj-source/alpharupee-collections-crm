@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, inr, num } from "./api.js";
+import { api, num } from "./api.js";
 import { mmss, when } from "./marketing.js";
 
-// The Marketing agent's calling screen: go available, take whichever customer Smartflo connects, save the outcome, send the payment link.
+// The Marketing agent's calling screen: go available on the campaign the Marketing Head chose, take whichever customer Smartflo connects, save the outcome.
 export default function MarketingAgent() {
   const [status, setStatus] = useState(null);
   const [s, setS] = useState(null);
@@ -40,13 +40,15 @@ export default function MarketingAgent() {
         {notice && <p role="status">{notice}</p>}
         <form className="card" onSubmit={start}>
           <h2>Go available</h2>
-          <p className="muted small">Campaign: {status.campaign.label} · {status.campaign.running ? "running" : "paused by your Marketing Head"} · calling hours {status.window}</p>
+          {status.campaign
+            ? <p className="muted small">Your campaign: {status.campaign.label} · {status.campaign.running ? "running" : "paused by your Marketing Head"} · calling hours {status.window}</p>
+            : <p className="warn">Your Marketing Head has not put you on a campaign yet. Ask them.</p>}
           {!status.enabled && <p className="warn">The dialler is switched off on this server.</p>}
           {!status.agent_ready && <p className="warn">Your Smartflo login id is not set up yet. Ask the Admin.</p>}
           {s?.expired && <p className="warn">Your Smartflo session ran out. Go available again.</p>}
           <label>Your Smartflo password<input type="password" autoComplete="off" required value={password} onChange={(e) => setPassword(e.target.value)} /></label>
           <p className="muted small">After you press the button Smartflo calls your phone. Answer it; customers are connected to you one after another.</p>
-          <div className="row"><button disabled={busy || !status.campaign.running || !status.agent_ready}>Go available</button></div>
+          <div className="row"><button disabled={busy || !status.campaign?.running || !status.agent_ready}>Go available</button></div>
         </form>
       </div>
     );
@@ -80,9 +82,9 @@ export default function MarketingAgent() {
       <div className="kpis">
         <div className="card kpi"><div className="muted small">Dials</div><div className="kpi-value">{num(st.dials)}</div><div className="muted small">target {st.target_dials}</div></div>
         <div className="card kpi"><div className="muted small">Connected</div><div className="kpi-value">{num(st.connected)}</div><div className="muted small">talk {mmss(st.talk_seconds)}</div></div>
-        <div className="card kpi"><div className="muted small">Promises</div><div className="kpi-value">{num(st.promises)}</div></div>
-        <div className="card kpi"><div className="muted small">Links sent</div><div className="kpi-value">{num(st.links)}</div></div>
-        <div className="card kpi"><div className="muted small">Recovered</div><div className="kpi-value">{inr(st.recovered)}</div><div className="muted small">target {inr(st.target_recovered)}</div></div>
+        <div className="card kpi"><div className="muted small">Spoken to</div><div className="kpi-value">{num(st.spoken)}</div><div className="muted small">target {st.target_talks}</div></div>
+        <div className="card kpi"><div className="muted small">Will complete today</div><div className="kpi-value">{num(st.will_complete)}</div></div>
+        <div className="card kpi"><div className="muted small">Call backs</div><div className="kpi-value">{num(st.call_backs)}</div></div>
       </div>
 
       {cur ? <Customer key={cur.id} cur={cur} awaiting={s.awaiting_outcome} outcomes={status.outcomes} onSaved={(r) => { setNotice(r.released ? "Outcome saved. Smartflo will ring your next customer." : r.warning); refresh(); }} /> : (
@@ -92,9 +94,9 @@ export default function MarketingAgent() {
       <section className="card scroll">
         <h2>My calls today</h2>
         <table>
-          <thead><tr><th>When</th><th>Account</th><th>Outcome</th><th>Promise</th><th className="r">Talk</th></tr></thead>
+          <thead><tr><th>When</th><th>Customer</th><th>Outcome</th><th>Call back at</th><th className="r">Talk</th></tr></thead>
           <tbody>
-            {s.calls.map((c) => <tr key={c.id}><td>{when(c.at)}</td><td>{c.account_id} · {c.borrower_name}</td><td>{c.outcome_label}</td><td>{c.promise_date ? `${c.promise_date} · ${inr(c.promise_amount)}` : ""}</td><td className="r">{mmss(c.talk_seconds)}</td></tr>)}
+            {s.calls.map((c) => <tr key={c.id}><td>{when(c.at)}</td><td>{c.customer_name} · {c.application_id}</td><td>{c.outcome_label}</td><td>{c.callback_at ? when(c.callback_at) : ""}</td><td className="r">{mmss(c.talk_seconds)}</td></tr>)}
             {s.calls.length === 0 && <tr><td colSpan="5" className="muted">No calls yet today.</td></tr>}
           </tbody>
         </table>
@@ -103,45 +105,37 @@ export default function MarketingAgent() {
   );
 }
 
+function localInput(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 function Customer({ cur, awaiting, outcomes, onSaved }) {
-  const [f, setF] = useState({ outcome: "", note: "", promise_date: "", promise_amount: "" });
+  const [f, setF] = useState({ outcome: "", note: "", callback_at: "" });
   const [error, setError] = useState("");
-  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   async function save(e) {
     e.preventDefault();
     setBusy(true); setError("");
-    const body = { loan: cur.id, outcome: f.outcome, note: f.note };
-    if (f.outcome === "promise") { body.promise_date = f.promise_date; body.promise_amount = f.promise_amount; }
-    try { onSaved(await api("/marketing/me/outcome", { method: "POST", body })); setF({ outcome: "", note: "", promise_date: "", promise_amount: "" }); }
+    const body = { lead: cur.id, outcome: f.outcome, note: f.note };
+    if (f.outcome === "call_back") body.callback_at = new Date(f.callback_at).toISOString();
+    try { onSaved(await api("/marketing/me/outcome", { method: "POST", body })); setF({ outcome: "", note: "", callback_at: "" }); }
     catch (err) { setError(err.message); } finally { setBusy(false); }
-  }
-  async function send(channel) {
-    setError(""); setNote("");
-    try {
-      await api(channel === "sms" ? "/messaging/sms" : "/messaging/whatsapp/send", { method: "POST", body: { loan: cur.id } });
-      setNote(channel === "sms" ? "SMS payment link sent." : "WhatsApp payment link sent.");
-    } catch (err) { setError(err.message); }
   }
   return (
     <section className="card">
-      <div className="row"><h2 className="grow">{cur.borrower_name}</h2>{awaiting && <span className="chip due">Outcome owed</span>}</div>
-      <p className="small">{cur.account_id} · {cur.product_code} · {cur.dpd} days past due · {cur.mobile}</p>
-      <p>Overdue <strong>{inr(cur.overdue_amount)}</strong> · outstanding {inr(cur.outstanding)} · closure amount {inr(cur.closure_amount)}{cur.closure_as_on ? ` (as on ${cur.closure_as_on})` : ""}</p>
-      {cur.oldest_due_date && <p className="muted small">Oldest due date {cur.oldest_due_date}{cur.last_repayment_date ? ` · last payment ${cur.last_repayment_date}` : ""}</p>}
-      <div className="row"><button type="button" onClick={() => send("sms")}>Send SMS link</button><button type="button" onClick={() => send("whatsapp")}>Send WhatsApp link</button></div>
-      {note && <p role="status" className="small">{note}</p>}
-      {cur.history.length > 0 && <p className="muted small">Earlier: {cur.history.map((h) => `${when(h.at)} ${h.outcome_label}`).join(" · ")}</p>}
+      <div className="row"><h2 className="grow">{cur.name}</h2>{awaiting && <span className="chip due">Outcome owed</span>}</div>
+      <p className="small">{cur.application_id} · {cur.mobile}</p>
+      <p><strong>{cur.reason_label}</strong></p>
+      <p className="muted small">Last active in the app {when(cur.last_activity)}</p>
+      {cur.history.length > 0 && <p className="muted small">Earlier calls: {cur.history.map((h) => `${when(h.at)} ${h.outcome_label}${h.note ? ` (${h.note})` : ""}`).join(" · ")}</p>}
       <form onSubmit={save}>
         <div className="filters">
           <select required value={f.outcome} onChange={(e) => setF({ ...f, outcome: e.target.value })} aria-label="Outcome"><option value="">Outcome…</option>{outcomes.map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}</select>
-          {f.outcome === "promise" && (
-            <>
-              <input type="date" required value={f.promise_date} onChange={(e) => setF({ ...f, promise_date: e.target.value })} aria-label="Promise date" />
-              <input type="number" min="1" required placeholder="Promised amount ₹" value={f.promise_amount} onChange={(e) => setF({ ...f, promise_amount: e.target.value })} aria-label="Promised amount" />
-            </>
+          {f.outcome === "call_back" && (
+            <input type="datetime-local" required min={localInput(new Date())} value={f.callback_at} onChange={(e) => setF({ ...f, callback_at: e.target.value })} aria-label="Call back at" />
           )}
-          <input placeholder="Note (optional)" maxLength={300} value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} aria-label="Note" />
+          <input placeholder={f.outcome === "needs_help" ? "What help does the customer need?" : "Note (optional)"} required={f.outcome === "needs_help"} maxLength={300} value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} aria-label="Note" />
           <button disabled={busy || !f.outcome}>Save outcome</button>
         </div>
         {error && <p className="error" role="alert">{error}</p>}
