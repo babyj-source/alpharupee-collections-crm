@@ -1,5 +1,4 @@
 from datetime import timedelta
-from decimal import Decimal
 from unittest import mock
 
 from django.test import override_settings
@@ -12,13 +11,11 @@ from accounts.permissions import IsSettled
 from dialer import views as dv
 from dialer.models import Campaign, DialAttempt, DialerProfile, DialerSession
 from dialer.tests.test_dialer import ON, FakeSmartflo
-from loans.models import CallAccess, Loan
 from loans.tests.test_workflow import Base
 from marketing import agent as mkt_agent
+from loans.models import Loan
 from marketing import services
-from marketing.models import AgentStatus, MarketingCall, TargetSetting
-from messaging.models import MessageLog
-from payments.models import PaymentLink
+from marketing.models import AgentCampaign, AgentStatus, LeadAttempt, LeadPush, LosLead, MarketingCall, TargetSetting
 
 
 def all_patterns(patterns=None, prefix=""):
@@ -50,9 +47,25 @@ class MarketingBase(Base):
             self.addCleanup(p.stop)
         DialerProfile.objects.create(user=self.m1, smartflo_email="m1@smartflo.test", agent_number="0707000001")
         DialerProfile.objects.create(user=self.m2, smartflo_email="m2@smartflo.test", agent_number="0707000002")
-        self.camp = services.campaign()
+        self.camp = services.campaign("approved")
         Campaign.objects.filter(pk=self.camp.pk).update(smartflo_campaign_id="901", smartflo_list_id="902", active=True)
         self.camp.refresh_from_db()
+        self.camp2 = services.campaign("application")
+        Campaign.objects.filter(pk=self.camp2.pk).update(smartflo_campaign_id="911", smartflo_list_id="912", active=True)
+        self.camp2.refresh_from_db()
+        now = timezone.now()
+        self.ap1 = self.lead("A1", "approved", "esign", "9111111111", "Asha Rao", now - timedelta(hours=2))
+        self.ap2 = self.lead("A2", "approved", "offer", "9222222222", "Ravi Kumar", now - timedelta(hours=1))
+        self.ap3 = self.lead("A3", "approved", "mandate", "9444444444", "Meena Das", now - timedelta(hours=3))
+        self.pd1 = self.lead("P1", "application", "selfie", "9333333333", "Sunil Roy", now - timedelta(hours=1))
+        self.pd2 = self.lead("P2", "application", "pan", "9555555555", "Geeta Nair", now - timedelta(minutes=30))
+        AgentCampaign.objects.create(agent=self.m1, campaign="approved")
+        AgentCampaign.objects.create(agent=self.m2, campaign="application")
+
+    @staticmethod
+    def lead(app, campaign, reason, mobile, name, at, in_pool=True):
+        return LosLead.objects.create(application_id=app, campaign=campaign, reason=reason, name=name, mobile="91" + mobile, stage="S", status="T",
+                                      last_activity=at, in_pool=in_pool)
 
     def post(self, user, path, body=None):
         return self.api(user).post(f"/api/marketing/{path}", body or {}, format="json")
@@ -97,17 +110,14 @@ class AccessTests(MarketingBase):
         for u in (self.head, self.a1):
             self.assertEqual(self.get(u, "overview").status_code, 403)
             self.assertEqual(self.get(u, "me/status").status_code, 403)
-        for path in ("overview", "customers", "agents", "campaign", "calls"):
+        for path in ("overview", "leads", "agents", "campaigns", "calls"):
             self.assertEqual(self.get(self.m1, path).status_code, 403, path)
         self.assertEqual(self.get(self.mh, "me/status").status_code, 403)        # the Head has no calling screen
         self.assertEqual(self.get(self.mh, "overview").status_code, 200)
 
-    def test_marketing_agent_cannot_reveal_a_number_but_the_head_can_and_it_is_logged(self):
-        CallAccess.objects.create(user=self.m1, loan=self.l1, expires_at=timezone.now() + timedelta(hours=1))
-        self.assertEqual(self.api(self.m1).post(f"/api/loans/{self.l1.pk}/mobile", {"which": "borrower"}, format="json").status_code, 403)
-        r = self.api(self.mh).post(f"/api/loans/{self.l1.pk}/mobile", {"which": "borrower"}, format="json")
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(AuditLog.objects.filter(action="mobile_revealed", user=self.mh).exists())
+    def test_marketing_cannot_reveal_a_collections_borrower_number(self):
+        for u in (self.m1,):
+            self.assertEqual(self.api(u).post(f"/api/loans/{self.l1.pk}/mobile", {"which": "borrower"}, format="json").status_code, 403)
 
     def test_users_can_be_made_with_the_marketing_roles(self):
         admin = User.objects.create_user("ad@x.com", "pw", name="Ad", mobile="919000000009", role="admin")
@@ -116,70 +126,143 @@ class AccessTests(MarketingBase):
         self.assertEqual(r.json()["user"]["role"], "mkt_agent")
 
 
-class CustomerTests(MarketingBase):
-    def test_head_sees_every_overdue_customer_with_masked_numbers(self):
-        r = self.get(self.mh, "customers").json()
-        accts = sorted(x["account_id"] for x in r["results"])
-        self.assertEqual(accts, ["L1", "L2"])             # L3 owes nothing, L4 is closed
+class LeadListTests(MarketingBase):
+    def test_head_sees_the_abandoned_applications_furthest_along_first_with_masked_numbers(self):
+        r = self.get(self.mh, "leads?campaign=approved").json()
+        self.assertEqual([x["application_id"] for x in r["results"]], ["A1", "A3", "A2"])        # e-sign, mandate, offer
+        r = self.get(self.mh, "leads").json()
         self.assertNotIn("9111111111", str(r))
-        self.assertNotIn("crm_status", r["results"][0])    # Collections' working fields are not shown
-        self.assertEqual(self.get(self.mh, "customers?dpd_min=30").json()["count"], 1)
-        self.assertEqual(self.get(self.mh, "customers?q=asha").json()["count"], 1)
+        self.assertEqual(r["results"][0]["mobile"], "XXXXXXXX1111")
+        self.assertEqual(r["results"][0]["reason_label"], "E-sign not completed")
+        self.assertEqual(self.get(self.mh, "leads?campaign=application").json()["count"], 2)
+        self.assertEqual(self.get(self.mh, "leads?reason=bank").json()["count"], 0)
+        self.assertEqual(self.get(self.mh, "leads?q=ravi").json()["count"], 1)
+        LosLead.objects.filter(pk=self.ap1.pk).update(in_pool=False)
+        self.assertEqual(self.get(self.mh, "leads").json()["count"], 4)
+        self.assertEqual(self.get(self.mh, "leads?in_pool=0").json()["count"], 5)
 
     def test_detail_shows_marketing_history_and_the_download_is_logged(self):
-        MarketingCall.objects.create(agent=self.m1, loan=self.l1, outcome="promise", called_at=timezone.now(), promise_date=timezone.localdate(), promise_amount=100)
-        d = self.get(self.mh, f"customers/{self.l1.pk}").json()
-        self.assertEqual(d["calls"][0]["outcome"], "promise")
-        r = self.get(self.mh, "customers/export.csv")
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap1, outcome="needs_help", note="wants a lower EMI", called_at=timezone.now())
+        d = self.get(self.mh, f"leads/{self.ap1.pk}").json()
+        self.assertEqual(d["calls"][0]["outcome"], "needs_help")
+        r = self.get(self.mh, "leads/export.csv")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("L1", r.content.decode())
-        self.assertNotIn("9111111111", r.content.decode())
+        body = r.content.decode()
+        self.assertIn("A1", body)
+        self.assertNotIn("9111111111", body)
         self.assertTrue(AuditLog.objects.filter(action="mkt_list_downloaded").exists())
+
+    def test_the_overdue_list_and_payment_links_are_gone_from_marketing(self):
+        for path in ("customers", "messages/bulk"):
+            self.assertEqual(self.api(self.mh).get(f"/api/marketing/{path}").status_code, 404, path)
 
 
 class PoolTests(MarketingBase):
-    def accounts(self):
-        return sorted(services.pool(self.camp).values_list("account_id", flat=True))
+    def apps(self, key="approved"):
+        return [l.application_id for l in services.pool(key)]
 
-    def test_every_overdue_customer_is_in_one_shared_pool_whoever_they_are_allocated_to(self):
-        self.assertEqual(self.accounts(), ["L1", "L2"])
+    def attempt(self, lead, n=1, connected=False):
+        s = DialerSession.objects.create(user=self.m1, campaign=self.camp, token_enc="x", token_expires_at=timezone.now() + timedelta(hours=1))
+        for i in range(n):
+            a = DialAttempt.objects.create(session=s, call_id=f"k{lead.pk}-{i}", started_at=timezone.now(), connected_at=timezone.now() if connected else None)
+            LeadAttempt.objects.create(attempt=a, lead=lead)
 
-    def test_three_attempts_a_day_across_both_teams_and_spoken_customers_drop_out(self):
-        s = DialerSession.objects.create(user=self.a1, campaign=Campaign.objects.get(key="dpd1_7"), token_enc="x", token_expires_at=timezone.now() + timedelta(hours=1))
-        for i in range(3):
-            DialAttempt.objects.create(session=s, loan=self.l1, call_id=f"k{i}", started_at=timezone.now())
-        self.assertEqual(self.accounts(), ["L2"])
-        DialAttempt.objects.create(session=s, loan=self.l2, call_id="k9", started_at=timezone.now(), connected_at=timezone.now())
-        self.assertEqual(self.accounts(), [])
+    def test_each_campaign_has_its_own_leads_furthest_in_the_journey_first_then_most_recent(self):
+        self.assertEqual(self.apps("approved"), ["A1", "A3", "A2"])           # e-sign, mandate, offer
+        self.assertEqual(self.apps("application"), ["P1", "P2"])              # selfie before PAN
+        l = self.lead("A4", "approved", "esign", "9666666666", "New Esign", timezone.now() - timedelta(minutes=5))
+        self.assertEqual(self.apps("approved")[:2], ["A4", "A1"])            # same step: the most recently active first
 
-    def test_marketing_outcome_and_wrong_number_take_a_customer_out(self):
-        MarketingCall.objects.create(agent=self.m1, loan=self.l1, outcome="refuses", called_at=timezone.now())
-        MarketingCall.objects.create(agent=self.m1, loan=self.l2, outcome="no_answer", called_at=timezone.now())
-        self.assertEqual(self.accounts(), ["L2"])           # no answer does not close a customer, refusing does
+    def test_leads_that_left_the_pool_are_not_called(self):
+        LosLead.objects.filter(pk=self.ap2.pk).update(in_pool=False)
+        self.assertEqual(self.apps(), ["A1", "A3"])
 
-    def test_push_sends_each_customer_once_a_day_longest_overdue_first(self):
-        sent, total, error = services.push_pool(self.camp, self.fake, by=self.mh)
-        self.assertEqual((sent, total, error), (2, 2, ""))
-        rows = [c for c in self.fake.calls if c[0] == "bulk_add_leads"][0][2]
-        self.assertEqual([r["field_2"] for r in rows], ["L2", "L1"])
-        self.assertEqual(services.push_pool(self.camp, self.fake)[0], 0)
+    def test_three_attempts_a_day_and_spoken_customers_drop_out(self):
+        self.attempt(self.ap1, 3)
+        self.assertEqual(self.apps(), ["A3", "A2"])
+        self.attempt(self.ap3, 1, connected=True)
+        self.assertEqual(self.apps(), ["A2"])
 
-    def test_collections_screens_do_not_list_the_marketing_campaign(self):
+    def test_no_answer_does_not_close_a_lead_but_the_other_outcomes_do(self):
+        now = timezone.now()
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap1, outcome="no_answer", called_at=now)
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap2, outcome="will_complete", called_at=now)
+        self.assertEqual(self.apps(), ["A1", "A3"])
+
+    def test_not_interested_wrong_number_and_took_a_loan_stay_out_for_days(self):
+        old = timezone.now() - timedelta(days=3)
+        for lead, o in ((self.ap1, "not_interested"), (self.ap2, "wrong_number"), (self.ap3, "took_loan")):
+            MarketingCall.objects.create(agent=self.m1, lead=lead, outcome=o, called_at=old)
+        self.assertEqual(self.apps(), [])
+
+    def test_a_call_back_waits_for_its_time_and_then_comes_back_even_after_a_talk_today(self):
+        now = timezone.now()
+        self.attempt(self.ap1, 1, connected=True)
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap1, outcome="call_back", callback_at=now + timedelta(hours=2), called_at=now)
+        self.assertNotIn("A1", self.apps())
+        MarketingCall.objects.filter(lead=self.ap1).update(callback_at=now - timedelta(minutes=1))
+        self.assertIn("A1", self.apps())
+
+    def test_push_sends_each_lead_once_a_day_in_journey_order_and_again_when_a_call_back_is_due(self):
+        sent, total, error = services.push_pool("approved", self.fake, by=self.mh)
+        self.assertEqual((sent, total, error), (3, 3, ""))
+        call = [c for c in self.fake.calls if c[0] == "bulk_add_leads"][0]
+        self.assertEqual(call[1], "902")
+        self.assertEqual([r["field_2"] for r in call[2]], ["A1", "A3", "A2"])
+        self.assertEqual(call[2][0], {"field_0": "9111111111", "field_1": "Asha Rao", "field_2": "A1"})
+        self.assertEqual(services.push_pool("approved", self.fake)[0], 0)
+        now = timezone.now()
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap1, outcome="call_back", callback_at=now + timedelta(seconds=1), called_at=now)
+        LeadPush.objects.filter(lead=self.ap1).update(pushed_at=now - timedelta(hours=1))
+        self.assertEqual(services.push_pool("approved", self.fake, now=now + timedelta(minutes=5))[0], 1)
+        self.assertEqual(services.push_pool("approved", self.fake, now=now + timedelta(minutes=6))[0], 0)
+        self.assertEqual(services.push_pool("application", self.fake)[0], 2)
+        self.assertEqual([c for c in self.fake.calls if c[0] == "bulk_add_leads"][-1][1], "912")
+
+    def test_collections_screens_do_not_list_the_marketing_campaigns(self):
         r = self.api(self.head).get("/api/dialer/pools").json()
-        self.assertNotIn("marketing", [p["key"] for p in r["pools"]])
+        self.assertFalse({"marketing", "marketing_application"} & {p["key"] for p in r["pools"]})
         r = self.api(self.a1).post("/api/dialer/session/start", {"campaign": "marketing", "smartflo_password": "x"}, format="json")
         self.assertEqual(r.status_code, 400)
 
 
+class AssignmentTests(MarketingBase):
+    def test_head_puts_an_agent_on_a_campaign_and_it_is_audited(self):
+        AgentCampaign.objects.all().delete()
+        r = self.api(self.mh).put(f"/api/marketing/agents/{self.m1.pk}/campaign", {"campaign": "application"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(services.assigned_key(self.m1), "application")
+        self.assertTrue(AuditLog.objects.filter(action="mkt_agent_assigned", detail="none -> application").exists())
+        self.assertEqual(self.api(self.mh).put(f"/api/marketing/agents/{self.m1.pk}/campaign", {"campaign": "x"}, format="json").status_code, 400)
+        self.assertEqual(self.api(self.m1).put(f"/api/marketing/agents/{self.m1.pk}/campaign", {"campaign": "approved"}, format="json").status_code, 403)
+        rows = {a["id"]: a["campaign"] for a in self.get(self.mh, "agents").json()["agents"]}
+        self.assertEqual(rows[self.m1.pk], "application")
+
+    def test_moving_a_signed_in_agent_signs_them_out_of_the_old_campaign(self):
+        self.start()
+        r = self.api(self.mh).put(f"/api/marketing/agents/{self.m1.pk}/campaign", {"campaign": "application"}, format="json")
+        self.assertTrue(r.json()["signed_out"])
+        self.assertFalse(DialerSession.objects.filter(user=self.m1, ended_at__isnull=True).exists())
+        self.start()
+        self.assertIn(("session_create", "agent-token", "911"), self.fake.calls)
+
+    def test_an_agent_with_no_campaign_cannot_start(self):
+        AgentCampaign.objects.filter(agent=self.m1).delete()
+        r = self.start()
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("campaign", r.json()["detail"])
+
+
 class AgentFlowTests(MarketingBase):
-    def test_start_signs_in_to_the_one_campaign_and_fills_the_shared_list_once(self):
+    def test_start_signs_in_to_the_agents_campaign_and_fills_its_list_once(self):
         r = self.start()
         self.assertEqual(r.status_code, 200, r.content)
-        self.assertEqual(r.json()["push"]["sent"], 2)
+        self.assertEqual(r.json()["push"]["sent"], 3)
         self.assertIn(("session_create", "agent-token", "901"), self.fake.calls)
         self.assertEqual(AgentStatus.objects.filter(agent=self.m1, state="available", ended_at__isnull=True).count(), 1)
         self.start(self.m2)
-        self.assertEqual(len([c for c in self.fake.calls if c[0] == "bulk_add_leads"]), 1)    # the second agent does not send it again
+        pushes = [c for c in self.fake.calls if c[0] == "bulk_add_leads"]
+        self.assertEqual([c[1] for c in pushes], ["902", "912"])         # each campaign's own list, once
 
     def test_start_is_refused_while_the_campaign_is_paused(self):
         Campaign.objects.filter(pk=self.camp.pk).update(active=False)
@@ -187,47 +270,64 @@ class AgentFlowTests(MarketingBase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("not running", r.json()["detail"])
 
-    def test_whoever_is_free_gets_the_call_and_the_customer_opens(self):
+    def test_the_lead_opens_when_the_call_connects(self):
         self.start()
         self.live("9222222222", "c-7", "answered")
         d = self.get(self.m1, "me/session").json()
         self.assertEqual(d["call"]["phase"], "connected")
-        self.assertEqual(d["current"]["account_id"], "L2")      # a customer allocated to Collections' other agent: still opens for this agent
-        self.assertNotIn("crm_status", d["current"])
-        self.assertTrue(CallAccess.objects.filter(user=self.m1, loan=self.l2).exists())
+        self.assertEqual(d["current"]["application_id"], "A2")
+        self.assertEqual(d["current"]["reason_label"], "Approved, has not accepted the offer")
+        self.assertEqual(d["current"]["mobile"], "XXXXXXXX2222")
+        self.assertTrue(LeadAttempt.objects.filter(lead=self.ap2, attempt__session__user=self.m1).exists())
 
-    def test_outcome_is_saved_in_marketing_records_only_and_smartflo_is_told(self):
-        DialerSession_ = DialerSession
+    def test_a_customer_of_the_other_campaign_does_not_open(self):
         self.start()
-        self.live("9111111111", "c-1", "answered")
+        self.live("9333333333", "c-8", "answered")          # a Push to Deal customer on an approved-campaign agent's line
+        d = self.get(self.m1, "me/session").json()
+        self.assertIsNone(d["current"])
+
+    def answered_and_ended(self, number="9111111111"):
+        self.start()
+        self.live(number, "c-1", "answered")
         self.get(self.m1, "me/session")
         self.fake.live = {"data": []}
-        self.get(self.m1, "me/session")                           # the call has ended
+        self.get(self.m1, "me/session")                      # the call has ended
+
+    def test_outcome_is_saved_in_marketing_records_only_and_smartflo_is_told(self):
+        self.answered_and_ended()
         with mock.patch.object(dv, "_status_id", return_value="55"):
-            r = self.post(self.m1, "me/outcome", {"loan": self.l1.pk, "outcome": "promise", "promise_date": str(self.day(2)), "promise_amount": "100"})
+            r = self.post(self.m1, "me/outcome", {"lead": self.ap1.pk, "outcome": "will_complete", "note": "will sign tonight"})
         self.assertEqual(r.status_code, 200, r.content)
         self.assertTrue(r.json()["released"], r.json())
-        c = MarketingCall.objects.get(loan=self.l1, outcome="promise")
-        self.assertEqual((c.agent, c.promise_amount), (self.m1, Decimal("100.00")))
+        c = MarketingCall.objects.get(lead=self.ap1, outcome="will_complete")
+        self.assertEqual(c.agent, self.m1)
         self.assertIn("disposition", self.fake.names())
         self.l1.refresh_from_db()
         self.assertEqual((self.l1.crm_status, self.l1.last_disposition), ("new", ""))      # Collections' fields untouched
-        from loans.models import Activity, Ptp
-        self.assertFalse(Ptp.objects.filter(loan=self.l1).exists())
-        self.assertFalse(Activity.objects.filter(loan=self.l1, kind="disposition").exists())
+        self.assertNotIn(self.ap1.application_id, [l.application_id for l in services.pool("approved")])
 
-    def test_a_promise_needs_a_date_within_a_week_and_an_amount(self):
-        self.start()
-        self.live("9111111111", "c-1", "answered")
-        self.get(self.m1, "me/session")
-        for body in ({"promise_amount": "100"}, {"promise_date": str(self.day(2))}, {"promise_date": str(self.day(9)), "promise_amount": "100"}):
-            r = self.post(self.m1, "me/outcome", {"loan": self.l1.pk, "outcome": "promise", **body})
+    def test_call_back_needs_a_future_time_within_a_week_and_needs_help_needs_a_note(self):
+        self.answered_and_ended()
+        soon = timezone.now() + timedelta(hours=3)
+        for body in ({}, {"callback_at": str(timezone.now() - timedelta(hours=1))}, {"callback_at": str(timezone.now() + timedelta(days=9))}):
+            r = self.post(self.m1, "me/outcome", {"lead": self.ap1.pk, "outcome": "call_back", **body})
             self.assertEqual(r.status_code, 400, body)
+        self.assertEqual(self.post(self.m1, "me/outcome", {"lead": self.ap1.pk, "outcome": "needs_help"}).status_code, 400)
+        with mock.patch.object(dv, "_status_id", return_value="55"):
+            self.assertEqual(self.post(self.m1, "me/outcome", {"lead": self.ap1.pk, "outcome": "needs_help", "note": "lower EMI"}).status_code, 200)
+            r = self.post(self.m1, "me/outcome", {"lead": self.ap1.pk, "outcome": "call_back", "callback_at": soon.isoformat()})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(MarketingCall.objects.get(lead=self.ap1).outcome, "call_back")      # one call, one outcome: the later save replaced the first
 
-    def test_an_agent_cannot_write_an_outcome_for_a_customer_not_on_their_line(self):
+    def test_the_old_overdue_outcomes_are_refused(self):
+        self.answered_and_ended()
+        for o in ("promise", "paid_today", "link_requested", "refuses"):
+            self.assertEqual(self.post(self.m1, "me/outcome", {"lead": self.ap1.pk, "outcome": o}).status_code, 400, o)
+
+    def test_an_agent_cannot_write_an_outcome_for_a_lead_not_on_their_line(self):
         self.start()
-        r = self.post(self.m1, "me/outcome", {"loan": self.l2.pk, "outcome": "refuses"})
-        self.assertEqual(r.status_code, 404)
+        self.assertEqual(self.post(self.m1, "me/outcome", {"lead": self.ap2.pk, "outcome": "not_interested"}).status_code, 404)
+        self.assertEqual(self.post(self.m1, "me/outcome", {"lead": 99999, "outcome": "not_interested"}).status_code, 404)
 
     def test_an_unanswered_call_is_logged_as_no_answer_by_itself(self):
         self.start()
@@ -235,10 +335,11 @@ class AgentFlowTests(MarketingBase):
         self.get(self.m1, "me/session")
         self.fake.live = {"data": []}
         self.get(self.m1, "me/session")
-        c = MarketingCall.objects.get(loan=self.l1)
+        c = MarketingCall.objects.get(lead=self.ap1)
         self.assertEqual(c.outcome, "no_answer")
         self.assertTrue(c.note.startswith("Automatic"))
-        self.assertEqual(self.l1.__class__.objects.get(pk=self.l1.pk).last_disposition, "")
+        self.assertEqual(Loan.objects.get(pk=self.l1.pk).last_disposition, "")
+        self.assertIn("A1", [l.application_id for l in services.pool("approved")])        # no answer does not close the lead
 
     def test_break_and_back_pause_smartflo_and_keep_the_time(self):
         self.start()
@@ -263,98 +364,68 @@ class AgentFlowTests(MarketingBase):
         self.assertEqual(r["agents"], [])
 
 
-class MessagingTests(MarketingBase):
-    def test_marketing_head_can_preview_and_agent_only_for_the_customer_on_the_line(self):
-        self.assertEqual(self.api(self.mh).get(f"/api/messaging/preview?loan={self.l1.pk}").status_code, 200)
-        self.assertEqual(self.api(self.m1).get(f"/api/messaging/preview?loan={self.l1.pk}").status_code, 404)
-        CallAccess.objects.create(user=self.m1, loan=self.l1, expires_at=timezone.now() + timedelta(hours=1))
-        self.assertEqual(self.api(self.m1).get(f"/api/messaging/preview?loan={self.l1.pk}").status_code, 200)
-
-    def test_bulk_send_reports_refusals_and_logs_the_send(self):
-        from messaging.service import SendRefused
-        def fake_send(loan, user, template_key=None, **kw):
-            if loan.pk == self.l2.pk:
-                raise SendRefused("This borrower has already had 2 SMS today. Try again tomorrow.")
-            return MessageLog.objects.create(loan=loan, channel="sms", template_key="t", state="sent", sent_by=user)
-        with mock.patch("marketing.views.send_sms_for_loan", fake_send):
-            r = self.post(self.mh, "messages/bulk", {"channel": "sms", "loan_ids": [self.l1.pk, self.l2.pk]})
-        self.assertEqual(r.status_code, 200, r.content)
-        d = r.json()
-        self.assertEqual((d["sent"], d["refused_count"]), (1, 1))
-        self.assertIn("already had 2 SMS", d["refused"][0]["reason"])
-        self.assertTrue(AuditLog.objects.filter(action="mkt_bulk_sent").exists())
-        self.assertEqual(self.post(self.m1, "messages/bulk", {"channel": "sms", "loan_ids": [self.l1.pk]}).status_code, 403)
-        self.assertEqual(self.post(self.mh, "messages/bulk", {"channel": "sms", "loan_ids": list(range(1, 202))}).status_code, 400)
-
-
 class NumbersTests(MarketingBase):
     def make_attempts(self):
         s = DialerSession.objects.create(user=self.m1, campaign=self.camp, token_enc="x", token_expires_at=timezone.now() + timedelta(hours=1))
         now = timezone.now()
-        a = DialAttempt.objects.create(session=s, loan=self.l1, call_id="1", started_at=now - timedelta(minutes=10), connected_at=now - timedelta(minutes=9),
+        a = DialAttempt.objects.create(session=s, call_id="1", started_at=now - timedelta(minutes=10), connected_at=now - timedelta(minutes=9),
                                        ended_at=now - timedelta(minutes=7), state="ended")
-        DialAttempt.objects.create(session=s, loan=self.l2, call_id="2", started_at=now - timedelta(minutes=5), state="ended", ended_at=now - timedelta(minutes=4))
+        b = DialAttempt.objects.create(session=s, call_id="2", started_at=now - timedelta(minutes=5), state="ended", ended_at=now - timedelta(minutes=4))
+        LeadAttempt.objects.create(attempt=a, lead=self.ap1)
+        LeadAttempt.objects.create(attempt=b, lead=self.ap2)
         return s, a
 
-    def test_dials_connect_rate_talk_time_and_promises(self):
+    def test_dials_connect_rate_talk_time_and_outcomes(self):
         _s, a = self.make_attempts()
-        MarketingCall.objects.create(agent=self.m1, loan=self.l1, attempt=a, outcome="promise", called_at=a.started_at, promise_date=self.day(1), promise_amount=100)
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap1, attempt=a, outcome="will_complete", called_at=a.started_at)
         d = self.get(self.mh, "overview").json()
         t = d["totals"]
-        self.assertEqual((t["dials"], t["connected"], t["connect_rate"], t["promises"], t["talk_seconds"]), (2, 1, 50, 1, 120))
+        self.assertEqual((t["dials"], t["connected"], t["connect_rate"], t["spoken"], t["will_complete"], t["talk_seconds"]), (2, 1, 50, 1, 1, 120))
         row = [x for x in d["agents"] if x["id"] == self.m1.pk][0]
-        self.assertEqual((row["dials"], row["avg_talk"], row["promise_amount"]), (2, 120, 100.0))
+        self.assertEqual((row["dials"], row["avg_talk"], row["will_complete"], row["campaign"]), (2, 120, 1, "approved"))
         self.assertEqual(len(d["trend"]), 14)
-        self.assertEqual(d["campaign"]["waiting"], 1)      # L1 was spoken to today, so only L2 is left
-
-    def test_a_payment_within_three_days_of_a_spoken_call_or_a_sent_link_is_credited(self):
-        now = timezone.now()
-        MarketingCall.objects.create(agent=self.m1, loan=self.l1, outcome="promise", called_at=now - timedelta(days=2))
-        m = MessageLog.objects.create(loan=self.l2, channel="sms", template_key="t", state="sent", sent_by=self.m2)
-        MessageLog.objects.filter(pk=m.pk).update(created_at=now - timedelta(minutes=30))
-        PaymentLink.objects.create(loan=self.l1, merchant_txn="T1", amount=100, payment_url="https://p/1", state="paid", paid_at=now)
-        PaymentLink.objects.create(loan=self.l2, merchant_txn="T2", amount=400, payment_url="https://p/2", state="paid", paid_at=now)
-        PaymentLink.objects.create(loan=self.l3, merchant_txn="T3", amount=50, payment_url="https://p/3", state="paid", paid_at=now)      # nobody from Marketing touched it
-        got = {p["loan"]: (p["agent"], p["via"]) for p in services.attributed_payments(now - timedelta(hours=1), now + timedelta(hours=1))}
-        self.assertEqual(got, {self.l1.pk: (self.m1.pk, "call"), self.l2.pk: (self.m2.pk, "link")})
-        MarketingCall.objects.filter(loan=self.l1).update(called_at=now - timedelta(days=5))
-        self.assertNotIn(self.l1.pk, {p["loan"] for p in services.attributed_payments(now - timedelta(hours=1), now + timedelta(hours=1))})
-        t = services.totals(services.agent_numbers(now - timedelta(hours=1), now + timedelta(hours=1)))
-        self.assertEqual((t["recovered"], t["links"], t["paid_links"], t["link_to_paid"]), (400.0, 1, 1, 100))
+        approved = [c for c in d["campaigns"] if c["key"] == "approved"][0]
+        self.assertEqual(approved["waiting"], 2)      # A1 was spoken to today, so A2 and A3 are left
+        self.assertNotIn("recovered", t)
 
     def test_agent_scorecard_drill_down_and_targets_are_audited(self):
         _s, a = self.make_attempts()
-        MarketingCall.objects.create(agent=self.m1, loan=self.l1, attempt=a, outcome="refuses", called_at=a.started_at)
+        MarketingCall.objects.create(agent=self.m1, lead=self.ap1, attempt=a, outcome="not_interested", called_at=a.started_at)
         d = self.get(self.mh, f"agents/{self.m1.pk}").json()
-        self.assertEqual(d["calls"][0]["outcome"], "refuses")
-        self.assertEqual(self.get(self.mh, f"calls?outcome=refuses").json()["count"], 1)
-        r = self.api(self.mh).put(f"/api/marketing/agents/{self.m1.pk}/target", {"dials": 60, "recovered": "12000"}, format="json")
+        self.assertEqual(d["calls"][0]["outcome"], "not_interested")
+        self.assertEqual(self.get(self.mh, "calls?outcome=not_interested").json()["count"], 1)
+        self.assertEqual(self.get(self.mh, "calls?campaign=application").json()["count"], 0)
+        r = self.api(self.mh).put(f"/api/marketing/agents/{self.m1.pk}/target", {"dials": 60, "talks": 20}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
-        self.assertEqual(TargetSetting.objects.get(agent=self.m1).dials, 60)
+        self.assertEqual(TargetSetting.objects.get(agent=self.m1).talks, 20)
         self.assertTrue(AuditLog.objects.filter(action="mkt_target_changed").exists())
-        self.assertEqual(self.api(self.m1).put(f"/api/marketing/agents/{self.m1.pk}/target", {"dials": 1, "recovered": "1"}, format="json").status_code, 403)
+        self.assertEqual(self.api(self.m1).put(f"/api/marketing/agents/{self.m1.pk}/target", {"dials": 1, "talks": 1}, format="json").status_code, 403)
 
-    def test_live_board_shows_each_agent(self):
+    def test_live_board_shows_each_agent_and_the_lead_on_the_line(self):
         self.start()
         self.live("9111111111", "c-1", "answered")
         self.get(self.m1, "me/session")
         board = {r["name"]: r for r in services.live_board()}
         self.assertEqual(board["Mkt One"]["state"], "on_call")
-        self.assertEqual(board["Mkt One"]["account_id"], "L1")
+        self.assertEqual(board["Mkt One"]["application_id"], "A1")
+        self.assertEqual(board["Mkt One"]["campaign"], "approved")
         self.assertEqual(board["Mkt Two"]["state"], "offline")
 
 
 class CampaignTests(MarketingBase):
-    def test_head_pauses_and_starts_and_it_is_audited(self):
-        r = self.api(self.mh).put("/api/marketing/campaign", {"active": False}, format="json")
+    def test_head_pauses_and_starts_a_campaign_and_it_is_audited(self):
+        r = self.api(self.mh).put("/api/marketing/campaigns/approved", {"active": False}, format="json")
         self.assertEqual((r.status_code, r.json()["running"]), (200, False))
         self.assertTrue(AuditLog.objects.filter(action="mkt_campaign_changed", detail="paused").exists())
+        self.assertTrue(Campaign.objects.get(pk=self.camp2.pk).active)          # the other campaign is untouched
         Campaign.objects.filter(pk=self.camp.pk).update(smartflo_list_id="")
-        r = self.api(self.mh).put("/api/marketing/campaign", {"active": True}, format="json")
+        r = self.api(self.mh).put("/api/marketing/campaigns/approved", {"active": True}, format="json")
         self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.api(self.mh).put("/api/marketing/campaigns/nope", {"active": True}, format="json").status_code, 404)
 
     def test_caller_id_is_kept_per_campaign_and_used_when_creating_it_in_smartflo(self):
-        self.api(self.mh).put("/api/marketing/campaign", {"caller_id": "1400123456"}, format="json")
+        self.api(self.mh).put("/api/marketing/campaigns/approved", {"caller_id": "1400123456"}, format="json")
+        self.api(self.mh).put("/api/marketing/campaigns/application", {"caller_id": "1400123456"}, format="json")
         self.camp.refresh_from_db()
         self.assertEqual(self.camp.caller_id, "1400123456")
         from dialer import setup
@@ -364,38 +435,39 @@ class CampaignTests(MarketingBase):
             self.assertEqual(setup.caller_did_id(client, "1400123456"), "7")
             self.assertEqual(setup.caller_did_id(client), "8")
 
-    def test_refresh_puts_new_customers_in_the_list(self):
-        r = self.post(self.mh, "campaign/refresh")
-        self.assertEqual(r.json()["sent"], 2)
+    def test_refresh_puts_new_leads_in_that_campaigns_list(self):
+        r = self.post(self.mh, "campaigns/approved/refresh")
+        self.assertEqual(r.json()["sent"], 3)
+        self.assertEqual(self.post(self.mh, "campaigns/application/refresh").json()["sent"], 2)
 
-    def test_routing_demo_names_the_free_agents_and_dials_nothing(self):
+    def test_routing_demo_names_the_free_agents_of_each_campaign_and_dials_nothing(self):
         self.start()
         self.start(self.m2)
         self.get(self.m1, "me/session")
         self.get(self.m2, "me/session")
-        d = self.get(self.mh, "campaign/routing").json()
-        self.assertEqual(sorted(d["free_agents"]), ["Mkt One", "Mkt Two"])
-        self.assertEqual(len(d["next"]), 2)
+        d = {c["key"]: c for c in self.get(self.mh, "campaigns/routing").json()["campaigns"]}
+        self.assertEqual(d["approved"]["free_agents"], ["Mkt One"])
+        self.assertEqual(d["application"]["free_agents"], ["Mkt Two"])
+        self.assertEqual([n["application_id"] for n in d["approved"]["next"]], ["A1", "A3", "A2"])
         self.assertNotIn("click_to_call", self.fake.names())
 
 
 class ProvisionTests(MarketingBase):
-    def test_the_marketing_campaign_is_made_in_smartflo_with_its_own_caller_id_and_only_marketing_agents(self):
+    def test_a_marketing_campaign_is_made_in_smartflo_with_its_own_caller_id_and_only_marketing_agents(self):
         from dialer.tests.test_setup import Account
         acct = Account()
         acct.users = [{"id": 601, "name": "Asha", "agent": {"id": "0606000001"}, "login_id": "asha@smartflo.test"},      # a Collections agent
                       {"id": 701, "name": "Mkt One", "agent": {"id": "0707000001"}, "login_id": "m1@smartflo.test"}]
         acct.list_my_numbers = lambda: [{"id": "11", "did": "+911600322818"}, {"id": "22", "did": "+911400123456"}]
         DialerProfile.objects.create(user=self.a1, smartflo_email="asha@smartflo.test", agent_number="0606000001")
-        Campaign.objects.filter(pk=self.camp.pk).update(smartflo_campaign_id="", smartflo_list_id="", active=False, caller_id="1400123456")
-        self.camp.refresh_from_db()
+        Campaign.objects.filter(pk=self.camp2.pk).update(smartflo_campaign_id="", smartflo_list_id="", active=False, caller_id="1400123456")
         admin = User.objects.create_user("ad@x.com", "pw", name="Ad", mobile="919000000009", role="admin")
         with mock.patch.object(dv, "get_client", return_value=acct), mock.patch("dialer.setup.provision_outcomes", return_value={"list_id": "55", "steps": []}), \
                 mock.patch("dialer.setup.outcome_list_id", return_value="55"):
-            r = self.api(admin).post("/api/dialer/smartflo/campaign/marketing", {}, format="json")
+            r = self.api(admin).post("/api/dialer/smartflo/campaign/marketing_application", {}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
         body = [c for c in acct.calls if c[0] == "create_campaign"][0][1]
         self.assertEqual(body["agent"], [701])                              # only the Marketing agent
         self.assertEqual(body["outbound_caller_id"], ["22"])               # the campaign's own number, not the server-wide one
-        self.camp.refresh_from_db()
-        self.assertTrue(self.camp.configured)
+        self.camp2.refresh_from_db()
+        self.assertTrue(self.camp2.configured)
