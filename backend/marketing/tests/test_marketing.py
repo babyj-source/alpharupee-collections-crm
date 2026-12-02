@@ -453,6 +453,12 @@ class CampaignTests(MarketingBase):
 
 
 class ProvisionTests(MarketingBase):
+    def test_smartflo_names_stay_within_its_25_character_limit(self):
+        from dialer import setup
+        for key in services.KEYS:
+            self.assertLessEqual(len(setup.clean_name(services.campaign(key).label, "CRM", setup.SMARTFLO_NAME_MAX)), 25)
+            self.assertLessEqual(len(setup.clean_name(services.campaign(key).label, "CRM")), 25)
+
     def test_a_marketing_campaign_is_made_in_smartflo_with_its_own_caller_id_and_only_marketing_agents(self):
         from dialer.tests.test_setup import Account
         acct = Account()

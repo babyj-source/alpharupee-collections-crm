@@ -16,9 +16,10 @@ MAX_ATTEMPTS_PER_DAY = int(getattr(settings, "MARKETING_MAX_ATTEMPTS_PER_DAY", 3
 CHUNK = 500
 TEAM_ROLES = [Role.MKT_HEAD, Role.MKT_AGENT]
 
+# Labels stay short: Smartflo refuses a list or campaign name over 25 characters, and the CRM adds "CRM " in front.
 # The two campaigns: LosLead.campaign value -> (dialler campaign key, label). The first keeps the key of the earlier single Marketing campaign,
 # so a Smartflo campaign already set up for it is reused.
-CAMPAIGNS = {"approved": ("marketing", "Marketing: approved, not completing"), "application": ("marketing_application", "Marketing: Push to Deal")}
+CAMPAIGNS = {"approved": ("marketing", "Mkt Approved"), "application": ("marketing_application", "Mkt Push to Deal")}
 KEYS = [k for k in CAMPAIGNS]
 
 # Call order: the customer furthest along the journey first (the closest to finishing). Lower = earlier.
