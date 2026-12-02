@@ -236,6 +236,8 @@ LMS_QUERY_TIMEOUT_MS = int(env("LMS_QUERY_TIMEOUT_MS", "30000"))
 # ---- LOS (read-only MongoDB): abandoned applications for the Marketing campaigns. Empty = not connected.
 LOS_MONGO_URI = env("LOS_MONGO_URI", "")
 LOS_MONGO_DB = env("LOS_MONGO_DB", "")
+LOS_RECENT_DAYS = int(env("LOS_RECENT_DAYS", "7"))          # a stuck application enters a Marketing list only if it was last touched within this many days
+LOS_WAIT_MINUTES = int(env("LOS_WAIT_MINUTES", "15"))       # ... and not earlier than this many minutes after the customer's last activity
 
 LOGGING = {
     "version": 1,
