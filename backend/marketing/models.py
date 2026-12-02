@@ -69,3 +69,28 @@ class TargetSetting(models.Model):
     dials = models.PositiveIntegerField(default=40)
     recovered = models.DecimalField(max_digits=14, decimal_places=2, default=8000)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class LosLead(models.Model):
+    """A customer who started a loan application in the LOS and stopped. Copied from the LOS (read-only MongoDB) by `manage.py sync_los`.
+    Holds only what a Marketing agent needs to call: application id, name, mobile, where the customer stopped and when they were last active.
+    Never holds PAN, Aadhaar, date of birth, address, bank details or documents."""
+
+    class Campaign(models.TextChoices):
+        APPROVED = "approved", "Approved, not completing"
+        APPLICATION = "application", "Push to Deal"
+
+    application_id = models.CharField(max_length=40, unique=True)
+    campaign = models.CharField(max_length=12, choices=Campaign.choices)
+    reason = models.CharField(max_length=20, help_text="the step the customer stopped at (see marketing.los.REASONS)")
+    name = models.CharField(max_length=120, blank=True)
+    mobile = models.CharField(max_length=15)
+    stage = models.CharField(max_length=30)
+    status = models.CharField(max_length=30)
+    last_activity = models.DateTimeField(help_text="the LOS's last update on the application")
+    in_pool = models.BooleanField(default=True, help_text="false once the customer moved on, went quiet for too long or turned out to hold an active loan")
+    first_seen = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["campaign", "in_pool", "-last_activity"]), models.Index(fields=["mobile"])]
