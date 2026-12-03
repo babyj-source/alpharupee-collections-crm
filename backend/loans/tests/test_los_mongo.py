@@ -20,6 +20,13 @@ class LosMongoHelpersTests(SimpleTestCase):
         self.assertEqual(s["a"], (2, ["int", "str"]))
         self.assertEqual(s["b"], (1, ["int"]))
 
+    def test_depth_option_goes_deeper_and_still_shows_no_values(self):
+        doc = {"a": {"b": {"c": {"d": {"e": 5}}}}}
+        self.assertNotIn("a.b.c.d.e", field_types(doc))
+        deep = field_types(doc, max_depth=6)
+        self.assertEqual(deep["a.b.c.d.e"], {"int"})
+        self.assertIn("a.b.c.d.e", shape([doc], 6))
+
     def test_personal_looking_names_are_refused(self):
         for bad in ("panNumber", "applicant.mobile", "aadhaar_status", "customer_name", "phoneNo", "email", "bankAccountNo"):
             self.assertTrue(is_sensitive(bad), bad)
