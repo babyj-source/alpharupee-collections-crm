@@ -19,7 +19,7 @@ from loans.workflow import CALL_END_HOUR, CALL_START_HOUR
 
 from . import services
 from .models import AgentStatus, LeadAttempt, LosLead, MarketingCall, Outcome, TargetSetting
-from .serializers import OutcomeSerializer, call_row, lead_data
+from .serializers import OutcomeSerializer, call_row, lead_data, screen_pop
 
 AUTO_NOANSWER_SECONDS = dv.AUTO_NOANSWER_SECONDS
 # The Smartflo call outcome each Marketing outcome is reported as (the Collections outcome list is what Smartflo holds). The CRM keeps the real one.
@@ -292,7 +292,7 @@ class SessionView(AgentView):
         if out["call"] or out["awaiting_outcome"]:
             lead = _lead_of(DialAttempt.objects.filter(session=s, call_id=s.last_unique_id).first()) if s.last_unique_id else None
             if lead:
-                out["current"] = {**lead_data(lead), "history": _history(lead)}
+                out["current"] = {**lead_data(lead), **screen_pop(lead, request.user, p.agent_number if p else ""), "history": _history(lead)}
         out["stats"] = my_numbers(request.user, now)
         out["calls"] = [call_row(c) for c in MarketingCall.objects.filter(agent=request.user, called_at__gte=services.day_start()).select_related("agent", "lead")[:15]]
         return Response(out)

@@ -5,7 +5,7 @@ from rest_framework import serializers
 
 from accounts.models import mask_mobile
 
-from .los import REASONS
+from .los import EVENTS, REASONS, SEGMENTS, repayment
 from .models import MarketingCall, Outcome
 
 
@@ -13,6 +13,35 @@ def lead_data(lead):
     """What Marketing sees of a lead: who, a masked number, where the customer stopped and when they were last active in the LOS."""
     return {"id": lead.pk, "application_id": lead.application_id, "name": lead.name, "mobile": mask_mobile(lead.mobile), "campaign": lead.campaign,
             "reason": lead.reason, "reason_label": REASONS.get(lead.reason, lead.reason), "last_activity": lead.last_activity, "in_pool": lead.in_pool}
+
+
+GROUP = "Telesales"
+
+
+def _screen_mobile(mobile):
+    """99••••9890: first two and last four digits, as on the agent's screen in the Push to Deal prototype."""
+    d = "".join(ch for ch in (mobile or "") if ch.isdigit())[-10:]
+    return f"{d[:2]}••••{d[-4:]}" if len(d) == 10 else mask_mobile(mobile)
+
+
+def screen_pop(lead, user, agent_number=""):
+    """Everything the agent sees once a call is connected: segment, tier, application, customer, offer, last step and who is calling.
+    The mobile number is masked; the figures come from the LOS copy made by sync_los."""
+    seg = SEGMENTS.get(lead.reason)
+    amount = float(lead.offer_amount) if lead.offer_amount is not None else None
+    rate = float(lead.roi_rate) if lead.roi_rate is not None else None
+    due = repayment(lead.offer_amount, lead.roi_rate, lead.roi_unit, lead.tenure_days)
+    return {
+        "segment": {"code": seg[0], "name": seg[1]} if seg else {"code": "", "name": REASONS.get(lead.reason, lead.reason)},
+        "tier": seg[2] if seg else "",
+        "mobile_screen": _screen_mobile(lead.mobile),
+        "offer": {"amount": amount, "product": lead.offer_product, "roi_rate": rate, "roi_unit": lead.roi_unit, "tenure_days": lead.tenure_days,
+                  "repayment": float(due) if due is not None else None, "expiry": None},
+        "last_event": EVENTS.get(lead.reason, ""),
+        "abandoned_at": lead.last_activity,
+        "group": GROUP,
+        "agent": {"number": agent_number, "name": getattr(user, "name", "") or ""},
+    }
 
 
 def call_row(c):

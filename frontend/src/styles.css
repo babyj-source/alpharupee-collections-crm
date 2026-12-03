@@ -186,3 +186,8 @@ audio { max-width: 100%; }
 
 .outcome-owed { margin-top: 10px; padding: 12px; border-radius: 8px; border: 2px solid #e0a100; background: color-mix(in srgb, #e0a100 14%, transparent); display: grid; gap: 8px; }
 .wweb-tabs { padding: 8px 12px 0; gap: 6px; }
+
+.calldetails { grid-template-columns: 1fr; gap: 0; margin: 8px 0 12px; max-width: 520px; }
+.calldetails .cd-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.chip.tier.hottest { background: color-mix(in srgb, var(--err) 30%, transparent); font-weight: 600; }
+.chip.tier.hot { background: color-mix(in srgb, #e0a100 35%, transparent); font-weight: 600; }
