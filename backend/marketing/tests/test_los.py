@@ -126,6 +126,20 @@ class OfferTests(Base):
         o = los.offer_of(self.offer_doc(sanctioned_amount="5000", interest=1.75, interest_unit="DAY", tenure=30, tenure_unit="DAY", product_id="P2"))
         self.assertEqual((int(o["offer_amount"]), o["offer_product"], float(o["roi_rate"]), o["roi_unit"], o["tenure_days"]), (5000, "P2", 1.75, "day", 30))
 
+    def test_the_accepted_offer_below_is_read_and_wins_over_the_first_offer(self):
+        d = self.offer_doc(sanctioned_amount="5000", interest=1.75, interest_unit="DAY", tenure=30, tenure_unit="DAY", product_id="P1")
+        d["data"]["alrpLoanDetails"]["alrpLoanDetails"] = {"loanDetails": {k: {"value": v} for k, v in dict(
+            sanctioned_amount="3000", interest=1, interest_unit="day", tenure=14, tenure_unit="day", product_id="P2").items()}}
+        o = los.offer_of(d)
+        self.assertEqual((int(o["offer_amount"]), o["offer_product"], float(o["roi_rate"]), o["tenure_days"]), (3000, "P2", 1.0, 14))
+
+    def test_only_the_accepted_offer_present(self):
+        d = doc("A8", stage="PROCESSING", status="BRE_APPROVED", done=(PAN, AAD, SELFIE, INFO, OFFER))
+        d["data"]["alrpLoanDetails"] = {"alrpLoanDetails": {"loanDetails": {"sanctioned_amount": {"value": "7000"}, "interest": {"value": 1.75},
+                                                                              "interest_unit": {"value": "DAY"}, "tenure": {"value": 30}, "tenure_unit": {"value": "DAY"}}}}
+        o = los.offer_of(d)
+        self.assertEqual((int(o["offer_amount"]), o["roi_unit"], o["tenure_days"]), (7000, "day", 30))
+
     def test_proposed_amount_is_the_fallback_and_missing_terms_stay_blank(self):
         o = los.offer_of(self.offer_doc(proposed_amount="3000"))
         self.assertEqual((int(o["offer_amount"]), o["roi_rate"], o["roi_unit"], o["tenure_days"], o["offer_product"]), (3000, None, "", None, ""))
@@ -150,4 +164,5 @@ class OfferTests(Base):
     def test_projection_reads_only_offer_terms_not_personal_loan_data(self):
         for key in los.PROJECTION:
             if "alrpLoanDetails" in key and key.startswith("data."):
+                self.assertNotIn(".bankAccount", key)
                 self.assertTrue(key.endswith(".value"), key)

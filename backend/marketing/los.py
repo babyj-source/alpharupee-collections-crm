@@ -47,6 +47,11 @@ PROJECTION = {
     "data.alrpLoanDetails.sanctioned_amount.value": 1, "data.alrpLoanDetails.proposed_amount.value": 1, "data.alrpLoanDetails.interest.value": 1,
     "data.alrpLoanDetails.interest_unit.value": 1, "data.alrpLoanDetails.tenure.value": 1, "data.alrpLoanDetails.tenure_unit.value": 1,
     "data.alrpLoanDetails.product_id.value": 1,
+    # Once the customer has accepted, the same terms are held one level down (in the LOS data.alrpLoanDetails.alrpLoanDetails.loanDetails).
+    "data.alrpLoanDetails.alrpLoanDetails.loanDetails.sanctioned_amount.value": 1, "data.alrpLoanDetails.alrpLoanDetails.loanDetails.proposed_amount.value": 1,
+    "data.alrpLoanDetails.alrpLoanDetails.loanDetails.interest.value": 1, "data.alrpLoanDetails.alrpLoanDetails.loanDetails.interest_unit.value": 1,
+    "data.alrpLoanDetails.alrpLoanDetails.loanDetails.tenure.value": 1, "data.alrpLoanDetails.alrpLoanDetails.loanDetails.tenure_unit.value": 1,
+    "data.alrpLoanDetails.alrpLoanDetails.loanDetails.product_id.value": 1,
 }
 
 # The Push to Deal segment a stopped application falls in (D, E, F as in the Push to Deal prototype) and its priority tier. The applications that
@@ -111,8 +116,14 @@ def _num(v):
 
 
 def _value(doc, key):
-    """`data.alrpLoanDetails.<key>.value` of an application, or None."""
-    return ((((((doc.get("data") or {}).get("alrpLoanDetails")) or {}).get(key)) or {}).get("value"))
+    """The offer term `key` of an application: from the accepted offer (data.alrpLoanDetails.alrpLoanDetails.loanDetails) when there is one,
+    otherwise from the offer as first made (data.alrpLoanDetails). None when neither has it."""
+    loan = ((doc.get("data") or {}).get("alrpLoanDetails")) or {}
+    for place in ((((loan.get("alrpLoanDetails")) or {}).get("loanDetails")) or {}, loan):
+        v = ((place.get(key)) or {}).get("value")
+        if v not in (None, ""):
+            return v
+    return None
 
 
 def offer_of(doc):
