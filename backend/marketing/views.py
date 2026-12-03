@@ -283,6 +283,13 @@ class CampaignRefreshView(HeadView):
         return Response({"sent": sent, "total": total, "error": error, "campaign": _campaign_card(key, camp)})
 
 
+class RingingView(HeadView):
+    """Customers being rung right now (Smartflo shows no agent for a call that has not been answered). Light enough to poll every few seconds."""
+
+    def get(self, request):
+        return Response({"ringing": services.ringing_now()})
+
+
 class CampaignRoutingView(HeadView):
     """What happens next, per campaign: the next five leads and which free agents of that campaign would get them. Nothing is dialled."""
 

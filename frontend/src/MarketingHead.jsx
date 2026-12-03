@@ -27,6 +27,29 @@ function Kpi({ label, value, sub }) {
   );
 }
 
+// Customers Smartflo is ringing right now (a call that has not been answered has no agent in Smartflo, so none is named).
+function RingingNow() {
+  const [rows, setRows] = useState(null);
+  useEffect(() => {
+    let live = true;
+    const load = () => api("/marketing/ringing").then((x) => live && setRows(x.ringing)).catch(() => {});
+    load();
+    const t = setInterval(load, 4000);
+    return () => { live = false; clearInterval(t); };
+  }, []);
+  return (
+    <div style={{ margin: "4px 0 14px" }}>
+      <strong>Customers ringing now</strong>{" "}<span className="muted small">updates every 4 seconds</span>
+      {rows && rows.length > 0 ? (
+        <table>
+          <thead><tr><th>Customer</th><th>Application</th><th>Campaign</th><th>Stopped at</th><th className="r">Ringing for</th></tr></thead>
+          <tbody>{rows.map((r) => <tr key={r.application_id}><td>{r.customer_name}</td><td>{r.application_id}</td><td>{CAMPAIGN_NAME[r.campaign]}</td><td>{r.reason_label}</td><td className="r">{mmss(r.seconds)}</td></tr>)}</tbody>
+        </table>
+      ) : <p className="muted small">{rows ? "No customer is ringing right now." : "Loading…"}</p>}
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------------------------------------- overview
 export function MktOverview({ go }) {
   const [period, setPeriod] = useState("today");
@@ -72,6 +95,7 @@ export function MktOverview({ go }) {
 
       <section className="card">
         <div className="row"><h2 className="grow">Team right now</h2><button className="ghost" onClick={() => go("mkt_agents")}>Agent performance →</button></div>
+        <RingingNow />
         <div className="scroll">
           <table>
             <thead><tr><th>Agent</th><th>Campaign</th><th>Status</th><th>Customer ringing / on the line</th><th className="r">Dials today</th></tr></thead>

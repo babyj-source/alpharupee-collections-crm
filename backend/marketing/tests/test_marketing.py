@@ -457,6 +457,22 @@ class NumbersTests(MarketingBase):
         row = {r["name"]: r for r in services.live_board()}["Mkt One"]
         self.assertGreaterEqual(row["waiting_seconds"], 590)
 
+    def test_ringing_now_lists_customers_smartflo_is_ringing_without_an_agent(self):
+        from django.core.cache import cache
+        cache.delete("mkt-ringing")
+        self.fake.live = {"data": [{"call_id": "r-1", "customer_number": "9222222222", "state": "Waiting in Queue", "source": None, "call_time": "00:00:07"},
+                                   {"call_id": "r-2", "customer_number": "9111111111", "state": "Answered", "source": "Extension-0707000001"},
+                                   {"call_id": "r-3", "customer_number": "9000000000", "state": "Waiting in Queue", "source": None}]}
+        d = self.get(self.mh, "ringing").json()
+        self.assertEqual([(r["application_id"], r["customer_name"], r["campaign"], r["seconds"]) for r in d["ringing"]], [("A2", "Ravi Kumar", "approved", 7)])
+        self.assertEqual(self.get(self.m1, "ringing").status_code, 403)
+
+    def test_ringing_now_is_empty_when_nobody_is_ringing(self):
+        from django.core.cache import cache
+        cache.delete("mkt-ringing")
+        self.fake.live = {"data": []}
+        self.assertEqual(self.get(self.mh, "ringing").json(), {"ringing": []})
+
 
 class CampaignTests(MarketingBase):
     def test_head_pauses_and_starts_a_campaign_and_it_is_audited(self):

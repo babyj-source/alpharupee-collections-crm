@@ -14,6 +14,7 @@ urlpatterns = [
     path("leads/export.csv", views.LeadsExportView.as_view()),
     path("leads/<int:pk>", views.LeadDetailView.as_view()),
     path("campaigns", views.CampaignsView.as_view()),
+    path("ringing", views.RingingView.as_view()),
     path("campaigns/routing", views.CampaignRoutingView.as_view()),
     path("campaigns/<str:key>", views.CampaignView.as_view()),
     path("campaigns/<str:key>/refresh", views.CampaignRefreshView.as_view()),

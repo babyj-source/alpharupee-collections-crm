@@ -8,8 +8,9 @@ from django.utils import timezone
 
 from accounts.models import Role, User
 from dialer.models import Campaign, CampaignPush, DialAttempt, DialerSession
-from dialer.smartflo import SmartfloError, last10
+from dialer.smartflo import SmartfloError, call_phase, last10, parse_live_calls
 
+from .los import REASONS
 from .models import CLOSED, AgentCampaign, AgentStatus, LeadAttempt, LeadPush, LosLead, MarketingCall
 
 MAX_ATTEMPTS_PER_DAY = int(getattr(settings, "MARKETING_MAX_ATTEMPTS_PER_DAY", 3))
@@ -241,6 +242,35 @@ def current_lead(session):
     """The lead on this session's latest call that has not ended, else its latest call."""
     link = LeadAttempt.objects.filter(attempt__session=session).select_related("lead").order_by("-attempt__started_at", "-id").first()
     return link.lead if link else None
+
+
+def ringing_now():
+    """The Marketing customers Smartflo is ringing at this moment. Smartflo lists a dialler call as 'Waiting in Queue' with no agent until the
+    customer answers, so these cannot be tied to an agent: each row is a customer, the campaign and how long it has been ringing.
+    One Smartflo read is shared by everyone looking, for 4 seconds."""
+    from django.core.cache import cache
+    from dialer import views as dv
+
+    cached = cache.get("mkt-ringing")
+    if cached is not None:
+        return cached
+    rows = []
+    if dv.enabled():
+        try:
+            calls, _unparsed = parse_live_calls(dv.get_client().live_calls(settings.SMARTFLO_API_TOKEN, None))
+        except SmartfloError:
+            calls = []
+        for c in calls:
+            if call_phase(c["state"]) != "ringing":
+                continue
+            for key in KEYS:
+                lead = match_lead(c["number"], key)
+                if lead:
+                    rows.append({"application_id": lead.application_id, "customer_name": lead.name, "campaign": key, "seconds": c["seconds"],
+                                 "reason_label": REASONS.get(lead.reason, lead.reason)})
+                    break
+    cache.set("mkt-ringing", rows, 4)
+    return rows
 
 
 def live_board(now=None):
