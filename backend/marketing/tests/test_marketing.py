@@ -436,6 +436,27 @@ class NumbersTests(MarketingBase):
         self.assertEqual(board["Mkt One"]["campaign"], "approved")
         self.assertEqual(board["Mkt Two"]["state"], "offline")
 
+    def test_live_board_shows_ringing_before_the_customer_answers(self):
+        self.start()
+        self.live("9111111111", "c-2", "ringing")
+        self.get(self.m1, "me/session")
+        row = {r["name"]: r for r in services.live_board()}["Mkt One"]
+        self.assertEqual((row["state"], row["application_id"]), ("ringing", "A1"))
+        self.live("9111111111", "c-2", "answered")
+        self.get(self.m1, "me/session")
+        self.assertEqual({r["name"]: r for r in services.live_board()}["Mkt One"]["state"], "on_call")
+
+    def test_live_board_shows_how_long_a_free_agent_has_waited(self):
+        self.start()
+        self.get(self.m1, "me/session")
+        row = {r["name"]: r for r in services.live_board()}["Mkt One"]
+        self.assertEqual(row["state"], "available")
+        self.assertLess(row["waiting_seconds"], 60)
+        DialerSession.objects.filter(user=self.m1, ended_at__isnull=True).update(started_at=timezone.now() - timedelta(minutes=10))
+        self.get(self.m1, "me/session")
+        row = {r["name"]: r for r in services.live_board()}["Mkt One"]
+        self.assertGreaterEqual(row["waiting_seconds"], 590)
+
 
 class CampaignTests(MarketingBase):
     def test_head_pauses_and_starts_a_campaign_and_it_is_audited(self):

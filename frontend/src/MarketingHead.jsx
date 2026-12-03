@@ -74,13 +74,13 @@ export function MktOverview({ go }) {
         <div className="row"><h2 className="grow">Team right now</h2><button className="ghost" onClick={() => go("mkt_agents")}>Agent performance →</button></div>
         <div className="scroll">
           <table>
-            <thead><tr><th>Agent</th><th>Campaign</th><th>Status</th><th>Customer on the line</th><th className="r">Dials today</th></tr></thead>
+            <thead><tr><th>Agent</th><th>Campaign</th><th>Status</th><th>Customer ringing / on the line</th><th className="r">Dials today</th></tr></thead>
             <tbody>
               {d.live.map((r) => (
                 <tr key={r.id}>
                   <td>{r.name}</td>
                   <td>{CAMPAIGN_NAME[r.campaign] || <span className="muted">not assigned</span>}</td>
-                  <td><span className={r.state === "available" || r.state === "on_call" ? "chip ok" : "chip"}>{STATE[r.state]}</span></td>
+                  <td><span className={r.state === "available" || r.state === "on_call" || r.state === "ringing" ? "chip ok" : "chip"}>{STATE[r.state]}</span>{r.state === "available" && r.waiting_seconds >= 120 && <span className="chip due" title="Free, and Smartflo has not offered a customer for this long"> waiting {hhmm(r.waiting_seconds)}</span>}</td>
                   <td>{r.application_id ? `${r.customer_name} · ${r.application_id}` : ""}</td>
                   <td className="r">{num(r.dials_today)}</td>
                 </tr>
