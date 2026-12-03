@@ -30,30 +30,30 @@ def valid_path(path):
     return bool(_PATH.match(path or "")) and ".." not in path and not path.startswith(("$", "."))
 
 
-def field_types(doc, prefix="", out=None, depth=0):
+def field_types(doc, prefix="", out=None, depth=0, max_depth=MAX_DEPTH):
     """{field path: {type names}} for one document. Arrays of objects are shown as `path[].child`."""
     out = {} if out is None else out
     for key, val in doc.items():
         path = f"{prefix}{key}"
         if isinstance(val, dict):
             out.setdefault(path, set()).add("object")
-            if depth < MAX_DEPTH:
-                field_types(val, path + ".", out, depth + 1)
+            if depth < max_depth:
+                field_types(val, path + ".", out, depth + 1, max_depth)
         elif isinstance(val, list):
             out.setdefault(path, set()).add("list")
             first = next((x for x in val if isinstance(x, dict)), None)
-            if first is not None and depth < MAX_DEPTH:
-                field_types(first, path + "[].", out, depth + 1)
+            if first is not None and depth < max_depth:
+                field_types(first, path + "[].", out, depth + 1, max_depth)
         else:
             out.setdefault(path, set()).add(type(val).__name__)
     return out
 
 
-def shape(docs):
+def shape(docs, max_depth=MAX_DEPTH):
     """Merge many documents: {path: (how many documents have it, sorted type names)}."""
     seen, types = {}, {}
     for d in docs:
-        for path, tset in field_types(d).items():
+        for path, tset in field_types(d, max_depth=max_depth).items():
             seen[path] = seen.get(path, 0) + 1
             types.setdefault(path, set()).update(tset)
     return {p: (seen[p], sorted(types[p])) for p in sorted(seen)}

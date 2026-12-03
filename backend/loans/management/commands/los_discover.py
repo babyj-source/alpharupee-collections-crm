@@ -18,6 +18,8 @@ class Command(BaseCommand):
         p.add_argument("--collection", default="", help="Only this collection")
         p.add_argument("--sample", type=int, default=50, help="Documents read per collection for the field list (newest first)")
         p.add_argument("--values", default="", help="Field path whose distinct values to count (needs --collection)")
+        p.add_argument("--depth", type=int, default=3, help="How many levels of nested fields to list (default 3, at most 8)")
+        p.add_argument("--under", default="", help="Only list field paths that start with this prefix, for example data.alrpLoanDetails")
         p.add_argument("--limit", type=int, default=40, help="Most values shown with --values")
 
     def handle(self, *a, **o):
@@ -47,7 +49,9 @@ class Command(BaseCommand):
             coll = db[c]
             out(f"\n== {c}  ~{coll.estimated_document_count()} documents")
             docs = list(coll.find({}).sort("_id", -1).limit(max(1, min(o["sample"], 500))))
-            for path, (n, types) in shape(docs).items():
+            for path, (n, types) in shape(docs, max(1, min(o["depth"], 8))).items():
+                if o["under"] and not (path == o["under"] or path.startswith(o["under"] + ".") or path.startswith(o["under"] + "[]")):
+                    continue
                 out(f"   {path}  [{'/'.join(types)}]  in {n}/{len(docs)}{'  (personal-looking name)' if is_sensitive(path) else ''}")
 
     def _values(self, db, o):
