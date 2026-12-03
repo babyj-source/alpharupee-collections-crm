@@ -460,6 +460,7 @@ class NumbersTests(MarketingBase):
     def test_ringing_now_lists_customers_smartflo_is_ringing_without_an_agent(self):
         from django.core.cache import cache
         cache.delete("mkt-ringing")
+        self.start()
         self.fake.live = {"data": [{"call_id": "r-1", "customer_number": "9222222222", "state": "Waiting in Queue", "source": None, "call_time": "00:00:07"},
                                    {"call_id": "r-2", "customer_number": "9111111111", "state": "Answered", "source": "Extension-0707000001"},
                                    {"call_id": "r-3", "customer_number": "9000000000", "state": "Waiting in Queue", "source": None}]}
@@ -467,11 +468,73 @@ class NumbersTests(MarketingBase):
         self.assertEqual([(r["application_id"], r["customer_name"], r["campaign"], r["seconds"]) for r in d["ringing"]], [("A2", "Ravi Kumar", "approved", 7)])
         self.assertEqual(self.get(self.m1, "ringing").status_code, 403)
 
+    def test_ringing_now_ignores_a_campaign_nobody_is_signed_in_to(self):
+        """Another team's campaign can ring a number that is also one of ours; only a running campaign with an agent can be Marketing's call."""
+        from django.core.cache import cache
+        cache.delete("mkt-ringing")
+        self.fake.live = {"data": [{"call_id": "r-1", "customer_number": "9222222222", "state": "Waiting in Queue", "source": None}]}
+        self.assertEqual(self.get(self.mh, "ringing").json(), {"ringing": []})
+
     def test_ringing_now_is_empty_when_nobody_is_ringing(self):
         from django.core.cache import cache
         cache.delete("mkt-ringing")
         self.fake.live = {"data": []}
         self.assertEqual(self.get(self.mh, "ringing").json(), {"ringing": []})
+
+    def test_unanswered_calls_count_as_dials_but_not_as_connected(self):
+        from marketing.models import UnansweredCall
+        now = timezone.now()
+        UnansweredCall.objects.create(call_id="u-1", campaign="approved", agent=self.m1, number_last4="1111", status="missed", at=now)
+        UnansweredCall.objects.create(call_id="u-2", campaign="approved", agent=None, number_last4="2222", status="missed", at=now)
+        self.start()
+        self.live("9111111111", "c-1", "answered")
+        self.get(self.m1, "me/session")
+        nums = services.agent_numbers(services.day_start(), now + timedelta(minutes=1))
+        t = services.totals(nums)
+        self.assertEqual((t["dials"], t["connected"], t["connect_rate"]), (3, 1, 33))
+        self.assertEqual(nums[self.m1.pk]["dials"], 2)            # the answered call and the missed one Smartflo named him for
+        self.assertEqual(nums[0]["dials"], 1)                       # a missed call with no agent named
+        self.assertEqual(services.trend(1, now + timedelta(minutes=1))[-1]["dials"], 3)
+
+    def test_a_call_seen_on_the_agents_screen_is_not_counted_twice(self):
+        from marketing.models import UnansweredCall
+        self.start()
+        self.live("9111111111", "c-1", "answered")
+        self.get(self.m1, "me/session")
+        UnansweredCall.objects.create(call_id="c-1", campaign="approved", agent=self.m1, number_last4="1111", status="missed", at=timezone.now())
+        t = services.totals(services.agent_numbers(services.day_start(), timezone.now() + timedelta(minutes=1)))
+        self.assertEqual(t["dials"], 1)
+
+
+class RecordsTests(MarketingBase):
+    def record(self, call_id, campaign, status, number="9222222222", agent="Extension-0707000001", time="10:00:00"):
+        return {"call_id": call_id, "date": timezone.localtime().strftime("%Y-%m-%d"), "time": time, "status": status, "direction": "outbound",
+                "client_number": number, "dialer_call_details": {"campaign_name": campaign}, "missed_agents": [{"name": "x", "number": agent}] if status != "answered" else [],
+                "agent_number": None}
+
+    def test_pull_keeps_only_unanswered_calls_of_the_marketing_campaigns(self):
+        from marketing import records
+        from marketing.models import UnansweredCall
+        recs = [self.record("a", "CRM Mkt Approved", "missed"), self.record("b", "CRM Mkt Approved", "answered"),
+                self.record("c", "Outbound Repeat", "missed"), self.record("d", "CRM Mkt Push to Deal", "dropped", number="9333333333", agent="")]
+        client = mock.Mock()
+        client.call_records.return_value = {"count": 4, "results": recs}
+        out = records.pull(client, timezone.now() - timedelta(hours=2))
+        self.assertEqual(out, {"read": 4, "kept": 2})
+        a = UnansweredCall.objects.get(call_id="a")
+        self.assertEqual((a.campaign, a.agent_id, a.lead_id, a.number_last4), ("approved", self.m1.pk, self.ap2.pk, "2222"))
+        d = UnansweredCall.objects.get(call_id="d")
+        self.assertEqual((d.campaign, d.agent_id, d.status), ("application", None, "dropped"))
+        records.pull(client, timezone.now() - timedelta(hours=2))      # again: no duplicates
+        self.assertEqual(UnansweredCall.objects.count(), 2)
+
+    def test_pull_reads_every_page(self):
+        from marketing import records
+        page1 = {"count": 201, "results": [self.record(f"p{i}", "Outbound Repeat", "missed") for i in range(200)]}
+        page2 = {"count": 201, "results": [self.record("last", "CRM Mkt Approved", "missed")]}
+        client = mock.Mock()
+        client.call_records.side_effect = [page1, page2]
+        self.assertEqual(records.pull(client, timezone.now() - timedelta(hours=1)), {"read": 201, "kept": 1})
 
 
 class CampaignTests(MarketingBase):
