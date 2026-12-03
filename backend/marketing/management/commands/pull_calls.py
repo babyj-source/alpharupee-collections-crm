@@ -4,7 +4,6 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from dialer import views as dv
-from dialer.smartflo import SmartfloError
 from marketing import records, services
 
 
@@ -20,8 +19,9 @@ class Command(BaseCommand):
             raise CommandError("Smartflo is switched off on this server, or no token is set.")
         now = timezone.now()
         since = services.day_start(timezone.localtime(now - timedelta(days=max(1, o["days"]) - 1)).date()) if o["days"] else records.since_default(now)
-        try:
-            r = records.pull(dv.get_client(), since, now)
-        except SmartfloError as exc:
-            raise CommandError(f"Could not read Smartflo's call records: {str(exc)[:200]}")
+        r = records.pull_range(dv.get_client(), since, now)
         self.stdout.write(f"call records read: {r['read']}; unanswered Marketing calls kept: {r['kept']}")
+        for start, why in r["failed"]:
+            self.stdout.write(f"could not read the records from {timezone.localtime(start):%d %b %H:%M}: {why}")
+        if r["failed"] and not r["read"]:
+            raise CommandError("Could not read Smartflo's call records.")

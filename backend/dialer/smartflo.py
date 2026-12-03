@@ -211,7 +211,7 @@ class SmartfloClient:
         for k, v in (("call_id", call_id), ("call_type", call_type), ("direction", direction)):
             if v:
                 params[k] = v
-        return self._call("GET", "/v1/call/records", settings.SMARTFLO_API_TOKEN, bearer=True, params=params)
+        return self._call("GET", "/v1/call/records", settings.SMARTFLO_API_TOKEN, bearer=True, params=params, patient=2)
 
     def list_leads(self, list_id, number=None, last_seen_id=None, limit=None):
         """The leads in a list with Smartflo's own status for each (dial_status, dialer_dial_status, call_count, retry_count, lead_picked).
