@@ -11,7 +11,7 @@ from dialer.models import Campaign, CampaignPush, DialAttempt, DialerSession
 from dialer.smartflo import SmartfloError, call_phase, last10, parse_live_calls
 
 from .los import REASONS
-from .models import CLOSED, AgentCampaign, AgentStatus, LeadAttempt, LeadPush, LosLead, MarketingCall
+from .models import CLOSED, AgentCampaign, AgentStatus, LeadAttempt, LeadPush, LosLead, MarketingCall, UnansweredCall
 
 MAX_ATTEMPTS_PER_DAY = int(getattr(settings, "MARKETING_MAX_ATTEMPTS_PER_DAY", 3))
 CHUNK = 500
@@ -179,12 +179,16 @@ def agent_numbers(start, end, now=None):
     now = now or timezone.now()
     nums = defaultdict(lambda: {"dials": 0, "connected": 0, "talk_seconds": 0, "spoken": 0, "will_complete": 0, "call_backs": 0, "needs_help": 0,
                                 "not_interested": 0, "available_seconds": 0, "break_seconds": 0, "outcomes": 0})
+    seen = set()
     for att in _marketing_attempts(start, end):
+        seen.add(att.call_id)
         n = nums[att.session.user_id]
         n["dials"] += 1
         if att.connected_at:
             n["connected"] += 1
             n["talk_seconds"] += _seconds(att, now)
+    for u in UnansweredCall.objects.filter(at__gte=start, at__lte=end).exclude(call_id__in=seen):
+        nums[u.agent_id or 0]["dials"] += 1               # a call nobody answered: a dial, not a connection (key 0 when Smartflo names no agent)
     for c in MarketingCall.objects.filter(called_at__gte=start, called_at__lte=end):
         n = nums[c.agent_id]
         n["outcomes"] += 1
@@ -221,11 +225,17 @@ def trend(days=14, now=None):
     first = today - timedelta(days=days - 1)
     start = day_start(first)
     rows = {first + timedelta(days=i): {"dials": 0, "connected": 0, "spoken": 0, "will_complete": 0} for i in range(days)}
+    seen = set()
     for att in _marketing_attempts(start, now):
+        seen.add(att.call_id)
         d = timezone.localtime(att.started_at).date()
         if d in rows:
             rows[d]["dials"] += 1
             rows[d]["connected"] += 1 if att.connected_at else 0
+    for u in UnansweredCall.objects.filter(at__gte=start, at__lte=now).exclude(call_id__in=seen):
+        d = timezone.localtime(u.at).date()
+        if d in rows:
+            rows[d]["dials"] += 1
     for c in MarketingCall.objects.filter(called_at__gte=start):
         d = timezone.localtime(c.called_at).date()
         if d in rows:
@@ -255,7 +265,10 @@ def ringing_now():
     if cached is not None:
         return cached
     rows = []
-    if dv.enabled():
+    # A call to one of our customers could also be another team's (Smartflo gives no campaign for a ringing call), so only campaigns that
+    # are running and have an agent signed in can be ringing for Marketing.
+    live_keys = [k for k, camp in campaigns() if camp.active and DialerSession.objects.filter(campaign=camp, ended_at__isnull=True, token_expires_at__gt=timezone.now()).exists()]
+    if live_keys and dv.enabled():
         try:
             calls, _unparsed = parse_live_calls(dv.get_client().live_calls(settings.SMARTFLO_API_TOKEN, None))
         except SmartfloError:
@@ -263,7 +276,7 @@ def ringing_now():
         for c in calls:
             if call_phase(c["state"]) != "ringing":
                 continue
-            for key in KEYS:
+            for key in live_keys:
                 lead = match_lead(c["number"], key)
                 if lead:
                     rows.append({"application_id": lead.application_id, "customer_name": lead.name, "campaign": key, "seconds": c["seconds"],

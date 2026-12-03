@@ -129,3 +129,17 @@ class LeadPush(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=["pushed_on", "campaign"])]
+
+
+class UnansweredCall(models.Model):
+    """A call the Marketing dialler placed that nobody picked up (missed, or dropped because no agent was free), read from Smartflo's call
+    records by `manage.py pull_calls`. The CRM only sees a call on an agent's screen once it is answered, so without these every dial looked
+    answered (Dials always equalled Connected). Answered calls are not stored here: the agents' own screens already record them."""
+
+    call_id = models.CharField(max_length=64, unique=True)
+    campaign = models.CharField(max_length=12, choices=LosLead.Campaign.choices)
+    agent = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+", help_text="the agent whose phone was rung, when Smartflo says")
+    lead = models.ForeignKey(LosLead, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    number_last4 = models.CharField(max_length=4, blank=True)
+    status = models.CharField(max_length=20)
+    at = models.DateTimeField(db_index=True)
