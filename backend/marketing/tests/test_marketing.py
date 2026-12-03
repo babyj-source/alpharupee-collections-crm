@@ -536,6 +536,18 @@ class RecordsTests(MarketingBase):
         client.call_records.side_effect = [page1, page2]
         self.assertEqual(records.pull(client, timezone.now() - timedelta(hours=1)), {"read": 201, "kept": 1})
 
+    def test_a_failed_chunk_does_not_lose_the_others(self):
+        from dialer.smartflo import SmartfloError
+        from marketing import records
+        from marketing.models import UnansweredCall
+        ok = {"count": 1, "results": [self.record("k1", "CRM Mkt Approved", "missed")]}
+        client = mock.Mock()
+        client.call_records.side_effect = [SmartfloError("timed out"), ok]
+        now = timezone.now()
+        out = records.pull_range(client, now - timedelta(hours=12), now, chunk_hours=6)
+        self.assertEqual((out["read"], out["kept"], len(out["failed"])), (1, 1, 1))
+        self.assertTrue(UnansweredCall.objects.filter(call_id="k1").exists())
+
 
 class CampaignTests(MarketingBase):
     def test_head_pauses_and_starts_a_campaign_and_it_is_audited(self):

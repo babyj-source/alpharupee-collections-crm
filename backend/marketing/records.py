@@ -81,6 +81,25 @@ def pull(client, since, until=None):
     return {"read": seen, "kept": kept}
 
 
+def pull_range(client, since, until, chunk_hours=6):
+    """`pull` in chunks of `chunk_hours`, oldest first, so one slow or failed read costs one chunk, not the whole range (the account holds every
+    team's calls: about 1,400 a day, read 200 at a time). What was read stays saved. Returns counts and the chunks that failed."""
+    from dialer.smartflo import SmartfloError
+
+    out = {"read": 0, "kept": 0, "failed": []}
+    start = since
+    while start < until:
+        end = min(start + timedelta(hours=chunk_hours), until)
+        try:
+            r = pull(client, start, end)
+            out["read"] += r["read"]
+            out["kept"] += r["kept"]
+        except SmartfloError as exc:
+            out["failed"].append((start, str(exc)[:120]))
+        start = end
+    return out
+
+
 def since_default(now=None):
     """Where to start reading: a little before the newest call we hold (a record can appear late), else the start of today."""
     now = now or timezone.now()
