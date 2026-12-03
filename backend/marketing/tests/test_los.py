@@ -114,3 +114,40 @@ class SyncTests(Base):
         self.run_sync([doc("A1", done=(PAN, AAD))])
         self.assertEqual(LosLead.objects.count(), 1)
         self.assertEqual(LosLead.objects.get().reason, "selfie")
+
+
+class OfferTests(Base):
+    def offer_doc(self, **vals):
+        d = doc("A9", stage="PROCESSING", status="BRE_APPROVED", done=(PAN, AAD, SELFIE, INFO))
+        d["data"]["alrpLoanDetails"] = {k: {"value": v} for k, v in vals.items()}
+        return d
+
+    def test_offer_terms_are_read_from_the_loan_details(self):
+        o = los.offer_of(self.offer_doc(sanctioned_amount="5000", interest=1.75, interest_unit="DAY", tenure=30, tenure_unit="DAY", product_id="P2"))
+        self.assertEqual((int(o["offer_amount"]), o["offer_product"], float(o["roi_rate"]), o["roi_unit"], o["tenure_days"]), (5000, "P2", 1.75, "day", 30))
+
+    def test_proposed_amount_is_the_fallback_and_missing_terms_stay_blank(self):
+        o = los.offer_of(self.offer_doc(proposed_amount="3000"))
+        self.assertEqual((int(o["offer_amount"]), o["roi_rate"], o["roi_unit"], o["tenure_days"], o["offer_product"]), (3000, None, "", None, ""))
+        o = los.offer_of(doc())
+        self.assertEqual((o["offer_amount"], o["tenure_days"]), (None, None))
+
+    def test_tenure_in_another_unit_or_junk_is_not_guessed(self):
+        o = los.offer_of(self.offer_doc(sanctioned_amount="abc", tenure=3, tenure_unit="MONTH"))
+        self.assertEqual((o["offer_amount"], o["tenure_days"]), (None, None))
+
+    def test_repayment_is_the_amount_plus_simple_interest(self):
+        self.assertEqual(los.repayment(5000, 1.75, "day", 30), 7625)
+        self.assertEqual(los.repayment(10000, 36, "year", 73), 10720)
+        self.assertIsNone(los.repayment(5000, None, "day", 30))
+        self.assertIsNone(los.repayment(5000, 1, "", 30))
+
+    def test_sync_saves_the_offer_on_the_lead(self):
+        los.sync(db=FakeDb([self.offer_doc(sanctioned_amount="5000", interest=1, interest_unit="day", tenure=14, tenure_unit="day", product_id="P1")]))
+        lead = LosLead.objects.get(application_id="A9")
+        self.assertEqual((int(lead.offer_amount), lead.offer_product, lead.roi_unit, lead.tenure_days), (5000, "P1", "day", 14))
+
+    def test_projection_reads_only_offer_terms_not_personal_loan_data(self):
+        for key in los.PROJECTION:
+            if "alrpLoanDetails" in key and key.startswith("data."):
+                self.assertTrue(key.endswith(".value"), key)

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, num } from "./api.js";
-import { mmss, when } from "./marketing.js";
+import { mmss, roiText, rupees, when } from "./marketing.js";
 
 // The Marketing agent's calling screen: go available on the campaign the Marketing Head chose, take whichever customer Smartflo connects, save the outcome.
 export default function MarketingAgent() {
@@ -110,6 +110,31 @@ function localInput(d) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// What the agent sees once the call is connected (the same fields as the Push to Deal prototype's screen-pop).
+function CallDetails({ cur }) {
+  const o = cur.offer || {};
+  const dash = "—";
+  const rows = [
+    ["Segment", cur.segment ? (cur.segment.code ? `${cur.segment.code} · ${cur.segment.name}` : cur.segment.name) : dash],
+    ["Priority tier", cur.tier ? <span className={`chip tier ${cur.tier.toLowerCase()}`}>{cur.tier}</span> : dash],
+    ["Application ID", cur.application_id],
+    ["Customer name", cur.name],
+    ["Mobile", cur.mobile_screen || cur.mobile],
+    ["Offer amount", o.amount != null ? `${rupees(o.amount)}${o.product ? ` · ${o.product}` : ""}` : dash],
+    ["ROI", roiText(o) || dash],
+    ["EMI (repayment)", o.repayment != null ? `${rupees(o.repayment)}${o.tenure_days ? ` in ${o.tenure_days} days` : ""}` : dash],
+    ["Offer expiry", o.expiry ? when(o.expiry) : dash],
+    ["Last LOS event", cur.last_event ? <code>{cur.last_event}</code> : dash],
+    ["Abandoned at", cur.abandoned_at ? when(cur.abandoned_at) : dash],
+    ["Group / agent", cur.agent ? `${cur.group} · ${cur.agent.number ? `agent ${cur.agent.number}` : "agent"}${cur.agent.name ? ` (${cur.agent.name})` : ""}` : dash],
+  ];
+  return (
+    <dl className="calldetails">
+      {rows.map(([k, v]) => (<div key={k} className="cd-row"><dt>{k}</dt><dd>{v}</dd></div>))}
+    </dl>
+  );
+}
+
 function Customer({ cur, awaiting, outcomes, onSaved }) {
   const [f, setF] = useState({ outcome: "", note: "", callback_at: "" });
   const [error, setError] = useState("");
@@ -125,9 +150,7 @@ function Customer({ cur, awaiting, outcomes, onSaved }) {
   return (
     <section className="card">
       <div className="row"><h2 className="grow">{cur.name}</h2>{awaiting && <span className="chip due">Outcome owed</span>}</div>
-      <p className="small">{cur.application_id} · {cur.mobile}</p>
-      <p><strong>{cur.reason_label}</strong></p>
-      <p className="muted small">Last active in the app {when(cur.last_activity)}</p>
+      <CallDetails cur={cur} />
       {cur.history.length > 0 && <p className="muted small">Earlier calls: {cur.history.map((h) => `${when(h.at)} ${h.outcome_label}${h.note ? ` (${h.note})` : ""}`).join(" · ")}</p>}
       <form onSubmit={save}>
         <div className="filters">

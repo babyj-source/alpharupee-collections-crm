@@ -280,6 +280,31 @@ class AgentFlowTests(MarketingBase):
         self.assertEqual(d["current"]["mobile"], "XXXXXXXX2222")
         self.assertTrue(LeadAttempt.objects.filter(lead=self.ap2, attempt__session__user=self.m1).exists())
 
+    def test_the_connected_call_shows_the_whole_details_panel(self):
+        LosLead.objects.filter(pk=self.ap3.pk).update(offer_amount=5000, offer_product="P2", roi_rate=1, roi_unit="day", tenure_days=14)
+        self.start()
+        self.live("9444444444", "c-9", "answered")
+        d = self.get(self.m1, "me/session").json()["current"]
+        self.assertEqual(d["segment"], {"code": "E", "name": "Accepted, Mandate/E-Sign Pending"})
+        self.assertEqual(d["tier"], "Hottest")
+        self.assertEqual((d["application_id"], d["name"], d["mobile_screen"]), ("A3", "Meena Das", "94••••4444"))
+        self.assertEqual(d["offer"]["amount"], 5000.0)
+        self.assertEqual((d["offer"]["product"], d["offer"]["roi_rate"], d["offer"]["roi_unit"], d["offer"]["tenure_days"]), ("P2", 1.0, "day", 14))
+        self.assertEqual(d["offer"]["repayment"], 5700.0)                 # 5,000 + 1% a day for 14 days
+        self.assertEqual(d["last_event"], "mandate_esign_abandoned")
+        self.assertEqual(d["group"], "Telesales")
+        self.assertEqual(d["agent"], {"number": "0707000001", "name": self.m1.name})
+        self.assertTrue(d["abandoned_at"])
+
+    def test_details_panel_without_an_offer_or_segment(self):
+        LosLead.objects.filter(pk=self.pd1.pk).update(in_pool=True)
+        from marketing.serializers import screen_pop
+        d = screen_pop(LosLead.objects.get(pk=self.pd1.pk), self.m2, "x")
+        self.assertEqual((d["segment"]["code"], d["tier"]), ("", ""))
+        self.assertEqual(d["segment"]["name"], "Selfie not done")
+        self.assertIsNone(d["offer"]["amount"])
+        self.assertIsNone(d["offer"]["repayment"])
+
     def test_a_customer_of_the_other_campaign_does_not_open(self):
         self.start()
         self.live("9333333333", "c-8", "answered")          # a Push to Deal customer on an approved-campaign agent's line

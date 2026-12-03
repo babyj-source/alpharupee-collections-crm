@@ -6,6 +6,7 @@ APPLICATION, status Active) and not past PAN/Aadhaar, selfie or application deta
 
 Only the fields listed in PROJECTION are ever read. Nothing is written to the LOS."""
 from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.conf import settings
@@ -42,6 +43,25 @@ PROJECTION = {
     "widgetMetadata.basicInformation.widgetStatus": 1, "widgetMetadata.alrpLoanDetails.widgetStatus": 1,
     "widgetMetadata.alrpBankAccount.widgetStatus": 1, "mandateRegistrationDetails.status": 1,
     "data.pan.data.mobileNumber": 1, "data.pan.data.nameAsOnCard": 1,
+    # The offer terms (loan amount, rate, period, product): no personal data.
+    "data.alrpLoanDetails.sanctioned_amount.value": 1, "data.alrpLoanDetails.proposed_amount.value": 1, "data.alrpLoanDetails.interest.value": 1,
+    "data.alrpLoanDetails.interest_unit.value": 1, "data.alrpLoanDetails.tenure.value": 1, "data.alrpLoanDetails.tenure_unit.value": 1,
+    "data.alrpLoanDetails.product_id.value": 1,
+}
+
+# The Push to Deal segment a stopped application falls in (D, E, F as in the Push to Deal prototype) and its priority tier. The applications that
+# stopped before the offer have no segment letter or tier in the prototype.
+SEGMENTS = {
+    "offer": ("D", "Offer Not Accepted", "Hot"),
+    "bank": ("E", "Accepted, Mandate/E-Sign Pending", "Hottest"),
+    "mandate": ("E", "Accepted, Mandate/E-Sign Pending", "Hottest"),
+    "esign": ("E", "Accepted, Mandate/E-Sign Pending", "Hottest"),
+}
+# The LOS does not keep named events, only the application's state, so the last event is worked out from the step the customer stopped at.
+EVENTS = {
+    "pan": "pan_abandoned", "aadhaar": "aadhaar_abandoned", "selfie": "selfie_abandoned", "details": "application_details_abandoned",
+    "details_done": "application_details_completed", "offer": "loan_offer_displayed", "bank": "disbursement_bank_entry_abandoned",
+    "mandate": "mandate_esign_abandoned", "esign": "mandate_esign_abandoned",
 }
 BATCH = 500
 
@@ -80,6 +100,41 @@ def classify(doc, esign=None):
             reason = "esign" if mandate == "REGISTERED" else "mandate"
         return reason, CAMPAIGN_OF[reason]
     return None
+
+
+def _num(v):
+    try:
+        out = Decimal(str(v).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return out if out.is_finite() and out >= 0 else None
+
+
+def _value(doc, key):
+    """`data.alrpLoanDetails.<key>.value` of an application, or None."""
+    return ((((((doc.get("data") or {}).get("alrpLoanDetails")) or {}).get(key)) or {}).get("value"))
+
+
+def offer_of(doc):
+    """The offer terms the LOS holds for an application (all None / blank when it has no offer yet): amount, product, rate, rate unit, days."""
+    amount = _num(_value(doc, "sanctioned_amount"))
+    if not amount:
+        amount = _num(_value(doc, "proposed_amount"))
+    rate = _num(_value(doc, "interest"))
+    unit = str(_value(doc, "interest_unit") or "").strip().lower()
+    days = _num(_value(doc, "tenure"))
+    if str(_value(doc, "tenure_unit") or "day").strip().lower() != "day":
+        days = None                         # only day-based tenures are known; anything else is left blank rather than guessed
+    return dict(offer_amount=amount or None, offer_product=str(_value(doc, "product_id") or "").strip()[:10],
+                roi_rate=rate, roi_unit=unit if unit in ("day", "year") else "", tenure_days=int(days) if days else None)
+
+
+def repayment(amount, rate, unit, days):
+    """What the customer repays after `days`: the amount plus simple interest. None when any term is missing."""
+    if not (amount and rate is not None and unit in ("day", "year") and days):
+        return None
+    per_day = Decimal(rate) / 100 / (1 if unit == "day" else 365)
+    return (Decimal(amount) * (1 + per_day * days)).quantize(Decimal("1"))
 
 
 def _aware(dt):
@@ -150,12 +205,13 @@ def sync(db=None, now=None, dry_run=False):
         reason, campaign = got
         eligible[(campaign, reason)] += 1
         rows[app_id] = dict(application_id=app_id, campaign=campaign, reason=reason, name=str(pan.get("nameAsOnCard") or "").strip().title()[:120],
-                            mobile=mobile, stage=d["stage"], status=d["status"], last_activity=_aware(d["updatedDate"]), in_pool=True)
+                            mobile=mobile, stage=d["stage"], status=d["status"], last_activity=_aware(d["updatedDate"]), in_pool=True, **offer_of(d))
     left = LosLead.objects.filter(in_pool=True).exclude(application_id__in=list(rows)).count()
     if not dry_run:
         objs = [LosLead(**r) for r in rows.values()]
         for i in range(0, len(objs), BATCH):
             LosLead.objects.bulk_create(objs[i:i + BATCH], update_conflicts=True, unique_fields=["application_id"],
-                                        update_fields=["campaign", "reason", "name", "mobile", "stage", "status", "last_activity", "in_pool"])
+                                        update_fields=["campaign", "reason", "name", "mobile", "stage", "status", "last_activity", "in_pool",
+                                                       "offer_amount", "offer_product", "roi_rate", "roi_unit", "tenure_days"])
         LosLead.objects.filter(in_pool=True).exclude(application_id__in=list(rows)).update(in_pool=False)
     return {"scanned": len(docs), "eligible": dict(eligible), "skipped": dict(skipped), "left": left}

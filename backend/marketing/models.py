@@ -73,7 +73,7 @@ class TargetSetting(models.Model):
 
 class LosLead(models.Model):
     """A customer who started a loan application in the LOS and stopped. Copied from the LOS (read-only MongoDB) by `manage.py sync_los`.
-    Holds only what a Marketing agent needs to call: application id, name, mobile, where the customer stopped and when they were last active.
+    Holds only what a Marketing agent needs to call: application id, name, mobile, where the customer stopped, when they were last active and the offer terms.
     Never holds PAN, Aadhaar, date of birth, address, bank details or documents."""
 
     class Campaign(models.TextChoices):
@@ -88,6 +88,11 @@ class LosLead(models.Model):
     stage = models.CharField(max_length=30)
     status = models.CharField(max_length=30)
     last_activity = models.DateTimeField(help_text="the LOS's last update on the application")
+    offer_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True, help_text="the amount offered (LOS data.alrpLoanDetails), when the application has an offer")
+    offer_product = models.CharField(max_length=10, blank=True, help_text="the LOS product id of the offer, for example P2")
+    roi_rate = models.DecimalField(max_digits=8, decimal_places=3, null=True, blank=True, help_text="interest rate of the offer, in per cent per roi_unit")
+    roi_unit = models.CharField(max_length=6, blank=True, help_text="day or year")
+    tenure_days = models.PositiveIntegerField(null=True, blank=True, help_text="repayment period of the offer in days")
     in_pool = models.BooleanField(default=True, help_text="false once the customer moved on, went quiet for too long or turned out to hold an active loan")
     first_seen = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

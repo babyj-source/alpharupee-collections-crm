@@ -6,3 +6,6 @@ export const STATE = { on_call: "On a call", available: "Available", break: "On 
 export const isMarketing = (u) => !!u && (u.role === "mkt_head" || u.role === "mkt_agent");
 // The Marketing Head's screens are open to the Admin too (to support the team).
 export const isMktHead = (u) => !!u && (u.role === "mkt_head" || u.role === "admin");
+// "1.75% per day" / "36% per year"; blank when the LOS has no rate.
+export const roiText = (o) => (o && o.roi_rate != null && o.roi_unit ? `${o.roi_rate}% per ${o.roi_unit}` : "");
+export const rupees = (n) => (n == null ? "" : `₹${Number(n).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`);
