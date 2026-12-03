@@ -263,6 +263,16 @@ def live_board(now=None):
             seen = bool(s.last_seen_at and (now - s.last_seen_at).total_seconds() <= IDLE_SECONDS)
             state = "on_call" if (seen and s.on_call) else "available" if seen else "idle"
         lead = current_lead(s) if state == "on_call" else None
+        waiting = None
+        if state == "on_call":
+            live = DialAttempt.objects.filter(session=s).exclude(state="ended").order_by("-id").first()
+            if live is not None and live.state == "ringing":
+                state = "ringing"              # Smartflo is ringing the customer, nobody has answered yet
+        elif state == "available":
+            last = DialAttempt.objects.filter(session=s).order_by("-id").first()
+            since = (last.ended_at or last.started_at) if last else s.started_at
+            waiting = max(0, int((now - since).total_seconds()))   # free, and Smartflo has not offered a customer for this long
         rows.append({"id": u.pk, "name": u.name, "state": state, "campaign": assign.get(u.pk, ""), "since": (s.paused_at or s.started_at) if s else None,
-                     "application_id": lead.application_id if lead else "", "customer_name": lead.name if lead else "", "dials_today": todays.get(u.pk, 0)})
+                     "application_id": lead.application_id if lead else "", "customer_name": lead.name if lead else "", "dials_today": todays.get(u.pk, 0),
+                     "waiting_seconds": waiting})
     return rows
