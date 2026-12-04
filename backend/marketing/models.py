@@ -79,8 +79,11 @@ class LosLead(models.Model):
     class Campaign(models.TextChoices):
         APPROVED = "approved", "Approved, not completing"
         APPLICATION = "application", "Push to Deal"
+        MISSED = "missed", "Missed callback (sales)"
+        REPEAT = "repeat", "Repeat (closed loan)"
+        CALLBACK = "callback", "Call back"           # customers an agent promised to ring: their LosLead stays in the campaign it came from
 
-    application_id = models.CharField(max_length=40, unique=True)
+    application_id = models.CharField(max_length=40, unique=True, help_text="the LOS application id; for a missed call or a closed loan, the CRM's own case id (MC... / RP...)")
     campaign = models.CharField(max_length=12, choices=Campaign.choices)
     reason = models.CharField(max_length=20, help_text="the step the customer stopped at (see marketing.los.REASONS)")
     name = models.CharField(max_length=120, blank=True)

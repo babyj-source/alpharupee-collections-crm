@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand, CommandError
 
-from marketing import los
+from marketing import los, repeat
 
 
 class Command(BaseCommand):
@@ -25,3 +25,9 @@ class Command(BaseCommand):
                 out(f"   {los.REASONS[reason]}: {n}")
         out("\nnot called: " + (", ".join(f"{k} {n}" for k, n in sorted(r["skipped"].items())) or "none"))
         out(f"left the list since the last run: {r['left']}")
+        try:          # Repeat (closed loan) comes from the LMS, not the LOS; a failure there must not hide the LOS result above
+            rp = repeat.sync(dry_run=o["dry_run"])
+            out(f"\ncampaign repeat (closed loan): {rp['eligible']} customer(s) of {rp['closed']} closed in the last 7 days; "
+                f"not called: {', '.join(f'{k} {n}' for k, n in sorted(rp['skipped'].items())) or 'none'}; left the list: {rp['left']}")
+        except Exception as exc:
+            out(f"\ncampaign repeat (closed loan): not updated ({type(exc).__name__}: {str(exc)[:160]})")

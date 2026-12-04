@@ -86,3 +86,26 @@ class LmsReader:
     def customers(self):
         sql = f"SELECT {CUSTOMER_COLUMNS} FROM `{self.schema}`.customers WHERE tenant_code = %s"
         return self._rows(sql, (self.tenant,))
+
+    # -- reads for Marketing's Repeat (closed loan) campaign
+    def closed_since(self, since):
+        """Accounts closed on or after the date `since`: one row per account and holder (the caller keeps the lowest holder_num)."""
+        sql = (f"SELECT account_id, customer_id, holder_num, first_name, middle_name, last_name, closed_on_value_date "
+               f"FROM `{self.schema}`.loan_od_account_view WHERE tenant_code = %s AND operational_status = 2 AND closed_on_value_date >= %s")
+        return self._rows(sql, (self.tenant, since))
+
+    def active_customer_ids(self):
+        """Every customer who holds an active account (a customer with one, however late, is Collections' and not a repeat customer)."""
+        sql = f"SELECT DISTINCT customer_id FROM `{self.schema}`.loan_od_account_view WHERE tenant_code = %s AND operational_status = 0"
+        return [r["customer_id"] for r in self._rows(sql, (self.tenant,))]
+
+    def phones(self, customer_ids):
+        """{customer_id: (phone1, phone2)} for these customers."""
+        ids, out = list(customer_ids), {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ", ".join(["%s"] * len(chunk))
+            sql = f"SELECT customer_id, phone1, phone2 FROM `{self.schema}`.customers WHERE tenant_code = %s AND customer_id IN ({marks})"
+            for r in self._rows(sql, (self.tenant, *chunk)):
+                out[str(r["customer_id"])] = (r.get("phone1"), r.get("phone2"))
+        return out

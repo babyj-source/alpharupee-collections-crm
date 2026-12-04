@@ -32,6 +32,8 @@ REASONS = {
     "bank": "Offer accepted, bank verification not done",
     "mandate": "Bank done, mandate (auto-debit) not completed",
     "esign": "E-sign not completed",
+    "missed": "Missed our sales line",
+    "repeat": "Loan closed, invite to apply again",
 }
 CAMPAIGN_OF = {r: "application" for r in ("pan", "aadhaar", "selfie", "details", "details_done")}
 CAMPAIGN_OF.update({r: "approved" for r in ("offer", "bank", "mandate", "esign")})
@@ -61,13 +63,17 @@ SEGMENTS = {
     "bank": ("E", "Accepted, Mandate/E-Sign Pending", "Hottest"),
     "mandate": ("E", "Accepted, Mandate/E-Sign Pending", "Hottest"),
     "esign": ("E", "Accepted, Mandate/E-Sign Pending", "Hottest"),
+    "missed": ("P1", "Missed callback (sales)", "P1"),
+    "repeat": ("P5", "Repeat (closed loan)", "P5"),
 }
 # The LOS does not keep named events, only the application's state, so the last event is worked out from the step the customer stopped at.
 EVENTS = {
     "pan": "pan_abandoned", "aadhaar": "aadhaar_abandoned", "selfie": "selfie_abandoned", "details": "application_details_abandoned",
     "details_done": "application_details_completed", "offer": "loan_offer_displayed", "bank": "disbursement_bank_entry_abandoned",
     "mandate": "mandate_esign_abandoned", "esign": "mandate_esign_abandoned",
+    "missed": "sales_call_missed", "repeat": "loan_closed",
 }
+LOS_CAMPAIGNS = ("approved", "application")         # the campaigns whose customers come from the LOS; sync_los touches only these
 BATCH = 500
 
 
@@ -217,12 +223,13 @@ def sync(db=None, now=None, dry_run=False):
         eligible[(campaign, reason)] += 1
         rows[app_id] = dict(application_id=app_id, campaign=campaign, reason=reason, name=str(pan.get("nameAsOnCard") or "").strip().title()[:120],
                             mobile=mobile, stage=d["stage"], status=d["status"], last_activity=_aware(d["updatedDate"]), in_pool=True, **offer_of(d))
-    left = LosLead.objects.filter(in_pool=True).exclude(application_id__in=list(rows)).count()
+    own = LosLead.objects.filter(campaign__in=LOS_CAMPAIGNS, in_pool=True)
+    left = own.exclude(application_id__in=list(rows)).count()
     if not dry_run:
         objs = [LosLead(**r) for r in rows.values()]
         for i in range(0, len(objs), BATCH):
             LosLead.objects.bulk_create(objs[i:i + BATCH], update_conflicts=True, unique_fields=["application_id"],
                                         update_fields=["campaign", "reason", "name", "mobile", "stage", "status", "last_activity", "in_pool",
                                                        "offer_amount", "offer_product", "roi_rate", "roi_unit", "tenure_days"])
-        LosLead.objects.filter(in_pool=True).exclude(application_id__in=list(rows)).update(in_pool=False)
+        own.exclude(application_id__in=list(rows)).update(in_pool=False)
     return {"scanned": len(docs), "eligible": dict(eligible), "skipped": dict(skipped), "left": left}

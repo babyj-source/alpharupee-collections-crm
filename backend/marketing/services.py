@@ -1,4 +1,4 @@
-"""Marketing's customers (LOS leads), its two campaigns and their Smartflo lists, and the numbers the Head's dashboards show."""
+"""Marketing's customers (LOS leads), its campaigns and their Smartflo lists, and the numbers the Head's dashboards show."""
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 
@@ -18,13 +18,25 @@ CHUNK = 500
 TEAM_ROLES = [Role.MKT_HEAD, Role.MKT_AGENT]
 
 # Labels stay short: Smartflo refuses a list or campaign name over 25 characters, and the CRM adds "CRM " in front.
-# The two campaigns: LosLead.campaign value -> (dialler campaign key, label). The first keeps the key of the earlier single Marketing campaign,
+# The campaigns: LosLead.campaign value -> (dialler campaign key, label). The first keeps the key of the earlier single Marketing campaign,
 # so a Smartflo campaign already set up for it is reused.
-CAMPAIGNS = {"approved": ("marketing", "Mkt Approved"), "application": ("marketing_application", "Mkt Push to Deal")}
+CAMPAIGNS = {"approved": ("marketing", "Mkt Approved"), "application": ("marketing_application", "Mkt Push to Deal"),
+             "missed": ("marketing_missed", "Mkt Missed Callback"), "repeat": ("marketing_repeat", "Mkt Repeat"),
+             "callback": ("marketing_callback", "Mkt Call Back")}
 KEYS = [k for k in CAMPAIGNS]
 
 # Call order: the customer furthest along the journey first (the closest to finishing). Lower = earlier.
 ORDER = {"esign": 0, "mandate": 1, "bank": 2, "offer": 3, "details_done": 0, "details": 1, "selfie": 2, "aadhaar": 3, "pan": 4}
+
+
+# Minutes before a customer who was rung and not reached may be sent to the Smartflo list again the same day (the call plan: within 15 minutes,
+# then 2 hours later). None = once a day. Never more than MAX_ATTEMPTS_PER_DAY calls a day (rule G4).
+RETRY_GAP = {"approved": 120, "missed": 120, "repeat": 120, "callback": 120}
+MISSED_FIRST_RETRY = timedelta(hours=2)          # Missed callback: first call at once, the next 2 hours later, the last on day 3 from 10:00
+MISSED_LAST_CALL_HOUR = 10
+MISSED_LAST_CALL_DAY = 3
+REPEAT_CALL_DAYS = (2, 5)                        # Repeat (closed loan): day 1 is the closure day; the customer is rung on day 2 and day 5
+CALLBACK_GRACE_DAYS = 2                          # a promised call-back still counts as due this many days after its time
 
 
 def campaign(key="approved"):
@@ -82,21 +94,131 @@ def callbacks_due(now):
     return out
 
 
-def pool(key, now=None):
-    """Leads this campaign may ring right now: still in the pool, minus anybody already rung the most times a day allows, anybody spoken to or
-    dealt with today, anybody who asked for a call-back later than now, and anybody who said no, was a wrong number or took a loan elsewhere
-    within the recent window. Ordered furthest in the journey first."""
-    now = now or timezone.now()
+def open_callbacks(now):
+    """lead id -> when the customer asked to be rung, for call-backs that have come due (within CALLBACK_GRACE_DAYS) and that nobody has dealt with
+    since: no later call on that customer other than an unanswered one."""
+    out = {}
+    for c in MarketingCall.objects.filter(outcome="call_back", callback_at__lte=now, callback_at__gte=now - timedelta(days=CALLBACK_GRACE_DAYS)).order_by("callback_at"):
+        out[c.lead_id] = c.callback_at
+    for lead_id, at in list(out.items()):
+        if MarketingCall.objects.filter(lead_id=lead_id, called_at__gt=at).exclude(outcome="no_answer").exists():
+            del out[lead_id]
+    return out
+
+
+def callback_enabled():
+    """Call-backs are rung by the Call back campaign once it is connected to Smartflo and running; until then they stay in the campaign they came from."""
+    c = campaign("callback")
+    return bool(c.active and c.configured)
+
+
+def dial_log(since):
+    """lead id -> the times this customer was rung since `since`, oldest first: the calls an agent's screen saw plus the calls nobody answered
+    that Smartflo's call records show (counted once even if both know the call)."""
+    log, seen = defaultdict(list), set()
+    for lead_id, call_id, at in LeadAttempt.objects.filter(attempt__started_at__gte=since).values_list("lead_id", "attempt__call_id", "attempt__started_at"):
+        log[lead_id].append(at)
+        seen.add(call_id)
+    for lead_id, call_id, at in UnansweredCall.objects.filter(at__gte=since, lead__isnull=False).values_list("lead_id", "call_id", "at"):
+        if call_id not in seen:
+            log[lead_id].append(at)
+    for times in log.values():
+        times.sort()
+    return log
+
+
+def dial_counts(since):
+    return {k: len(v) for k, v in dial_log(since).items()}
+
+
+def _in_order(ids):
+    """The leads with these ids, in the order given."""
+    ids = list(ids)
+    if not ids:
+        return LosLead.objects.none()
+    return LosLead.objects.filter(pk__in=ids).order_by(Case(*[When(pk=pk, then=Value(i)) for i, pk in enumerate(ids)], output_field=IntegerField()))
+
+
+def _spoken_or_closed(campaign_key=None):
+    qs = MarketingCall.objects.exclude(outcome__in=["no_answer", "call_back"])
+    return qs.filter(lead__campaign=campaign_key).values("lead_id") if campaign_key else qs.values("lead_id")
+
+
+def missed_pool(now):
+    """Missed callback (sales): ring at once; again 2 hours after the first call; the last call on day 3 from 10:00 (day 1 = the day the customer
+    called; last_activity of the case is the time of the first missed call). Nobody who was spoken to and dealt with is rung again, and a case ends
+    after 3 calls. Oldest miss first (nearest to its 30-minute target)."""
+    local = timezone.localtime(now)
+    log = dial_log(now - timedelta(days=MISSED_LAST_CALL_DAY + 2))
+    out = []
+    for lead in LosLead.objects.filter(campaign="missed", in_pool=True).exclude(pk__in=_spoken_or_closed("missed")).order_by("last_activity", "id"):
+        times = [t for t in log.get(lead.pk, []) if t >= lead.last_activity]
+        n = len(times)
+        if n == 0:
+            out.append(lead.pk)
+        elif n == 1 and now - times[0] >= MISSED_FIRST_RETRY:
+            out.append(lead.pk)
+        elif n == 2:
+            day = (local.date() - timezone.localtime(lead.last_activity).date()).days + 1
+            if day >= MISSED_LAST_CALL_DAY and local.hour >= MISSED_LAST_CALL_HOUR and now - times[1] >= MISSED_FIRST_RETRY:
+                out.append(lead.pk)
+    return _in_order(out)
+
+
+def repeat_day(lead, now):
+    """Which day after the loan closed it is (day 1 = the closure day)."""
+    return (timezone.localtime(now).date() - timezone.localtime(lead.last_activity).date()).days + 1
+
+
+def repeat_pool(now):
+    """Repeat (closed loan): rung on day 2 and day 5 after closure, up to 3 calls a day, nobody dealt with. Oldest closure first."""
     start = day_start(timezone.localtime(now).date())
-    today = LeadAttempt.objects.filter(attempt__started_at__gte=start)
-    over_cap = today.values("lead_id").annotate(n=Count("id")).filter(n__gte=MAX_ATTEMPTS_PER_DAY).values("lead_id")
-    talked = today.filter(attempt__connected_at__isnull=False).values("lead_id")
+    counts = dial_counts(start)
+    out = []
+    qs = LosLead.objects.filter(campaign="repeat", in_pool=True).exclude(pk__in=_spoken_or_closed("repeat")).order_by("last_activity", "id")
+    closed_recently = set(MarketingCall.objects.filter(outcome__in=CLOSED, called_at__gte=now - timedelta(days=settings.LOS_RECENT_DAYS)).values_list("lead_id", flat=True))
+    for lead in qs:
+        if lead.pk in closed_recently or repeat_day(lead, now) not in REPEAT_CALL_DAYS or counts.get(lead.pk, 0) >= MAX_ATTEMPTS_PER_DAY:
+            continue
+        out.append(lead.pk)
+    return _in_order(out)
+
+
+def callback_pool(now):
+    """Call back: customers an agent promised to ring, once the time has come, oldest promise first, up to 3 calls since the promise."""
+    due = open_callbacks(now)
+    log = dial_log(now - timedelta(days=CALLBACK_GRACE_DAYS + 1))
+    out = []
+    for lead in LosLead.objects.filter(pk__in=list(due), in_pool=True):
+        if len([t for t in log.get(lead.pk, []) if t >= due[lead.pk]]) < MAX_ATTEMPTS_PER_DAY:
+            out.append(lead.pk)
+    return _in_order(sorted(out, key=lambda pk: due[pk]))
+
+
+def pool(key, now=None):
+    """Leads this campaign may ring right now. The two LOS campaigns: still in the pool, minus anybody already rung the most times a day allows
+    (calls Smartflo's records show count), anybody spoken to or dealt with today, anybody who asked for a call-back later than now, and anybody who
+    said no, was a wrong number or took a loan elsewhere within the recent window; furthest in the journey first. Missed callback, Repeat and
+    Call back have their own call plans (see missed_pool, repeat_pool, callback_pool)."""
+    now = now or timezone.now()
+    if key == "missed":
+        return missed_pool(now)
+    if key == "repeat":
+        return repeat_pool(now)
+    if key == "callback":
+        return callback_pool(now)
+    start = day_start(timezone.localtime(now).date())
+    over_cap = [pk for pk, n in dial_counts(start).items() if n >= MAX_ATTEMPTS_PER_DAY]
+    talked = LeadAttempt.objects.filter(attempt__started_at__gte=start, attempt__connected_at__isnull=False).values("lead_id")
     done = MarketingCall.objects.filter(called_at__gte=start).exclude(outcome__in=["no_answer", "call_back"]).values("lead_id")
     closed = MarketingCall.objects.filter(outcome__in=CLOSED, called_at__gte=now - timedelta(days=settings.LOS_RECENT_DAYS)).values("lead_id")
     later = MarketingCall.objects.filter(outcome="call_back", callback_at__gt=now).values("lead_id")
-    due = list(callbacks_due(now))        # a customer who asked to be rung later today and whose time has come is back in, however often they were rung
     qs = LosLead.objects.filter(campaign=key, in_pool=True).exclude(pk__in=done).exclude(pk__in=closed).exclude(pk__in=later)
-    qs = qs.filter((~Q(pk__in=over_cap) & ~Q(pk__in=talked)) | Q(pk__in=due))
+    if callback_enabled():
+        qs = qs.exclude(pk__in=list(open_callbacks(now))).filter(~Q(pk__in=over_cap) & ~Q(pk__in=talked))      # the Call back campaign rings them
+    else:
+        due = list(callbacks_due(now))        # a customer who asked to be rung later today and whose time has come is back in, however often they were rung
+        qs = qs.filter((~Q(pk__in=over_cap) & ~Q(pk__in=talked)) | Q(pk__in=due))
     return order_by_journey(qs)
 
 
@@ -105,7 +227,10 @@ def match_lead(number, key):
     n = last10(number)
     if not n:
         return None
-    return LosLead.objects.filter(campaign=key, mobile="91" + n).order_by("-in_pool", "-last_activity").first()
+    qs = LosLead.objects.filter(mobile="91" + n)
+    if key != "callback":                  # a call-back is to a customer of any campaign
+        qs = qs.filter(campaign=key)
+    return qs.order_by("-in_pool", "-last_activity").first()
 
 
 def lead_row(lead):
@@ -113,16 +238,30 @@ def lead_row(lead):
 
 
 def push_pool(key, client, by=None, now=None):
-    """Send the campaign's pool to its Smartflo list, furthest in the journey first, skipping leads already sent today (unless the customer's
-    call-back time has come since). Returns (sent, total, error). Stops at the first Smartflo error; what was sent stays recorded."""
+    """Send the campaign's pool to its Smartflo list, in the pool's order, skipping leads already sent today. A lead is sent again the same day
+    when its customer's call-back time has come since, or (campaigns with a RETRY_GAP) when every earlier send was rung without success, the gap
+    has passed and the day's call limit is not used up. Returns (sent, total, error). Stops at the first Smartflo error; what was sent stays recorded."""
     now = now or timezone.now()
     camp = campaign(key)
     today = timezone.localtime(now).date()
-    last = {}
+    sent_at = defaultdict(list)
     for lead_id, at in LeadPush.objects.filter(campaign=camp, pushed_on=today).values_list("lead_id", "pushed_at"):
-        last[lead_id] = max(at, last.get(lead_id, at))
-    due = callbacks_due(now)
-    leads = [l for l in pool(key, now) if l.pk not in last or (l.pk in due and due[l.pk] > last[l.pk])]
+        sent_at[lead_id].append(at)
+    due = open_callbacks(now) if key == "callback" else callbacks_due(now)
+    gap = RETRY_GAP.get(key)
+    tries = dial_counts(day_start(today)) if gap else {}
+
+    def sendable(lead):
+        ats = sent_at.get(lead.pk)
+        if not ats:
+            return True
+        last = max(ats)
+        if lead.pk in due and due[lead.pk] > last:
+            return True
+        n = tries.get(lead.pk, 0)
+        return bool(gap) and len(ats) <= n < MAX_ATTEMPTS_PER_DAY and now - last >= timedelta(minutes=gap)
+
+    leads = [l for l in pool(key, now) if sendable(l)]
     sent, error = 0, ""
     try:
         for i in range(0, len(leads), CHUNK):

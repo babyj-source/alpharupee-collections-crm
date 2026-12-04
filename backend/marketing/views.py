@@ -57,7 +57,7 @@ def _agent_rows(start, end, now=None):
 
 
 def _campaign_card(key, camp, now=None):
-    return {"key": key, "label": camp.label, "running": bool(camp.active), "configured": camp.configured, "caller_id": camp.caller_id,
+    return {"key": key, "dialler_key": camp.key, "label": camp.label, "running": bool(camp.active), "configured": camp.configured, "caller_id": camp.caller_id,
             "waiting": services.pool(key, now).count(), "in_list": LosLead.objects.filter(campaign=key, in_pool=True).count(),
             "last_pushed_at": camp.last_pushed_at, "last_pushed_count": camp.last_pushed_count,
             "smartflo_campaign_id": camp.smartflo_campaign_id, "smartflo_list_id": camp.smartflo_list_id,

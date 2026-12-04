@@ -3,7 +3,7 @@ import { api, num } from "./api.js";
 import { STATE, hhmm, mmss, when } from "./marketing.js";
 
 const PERIODS = [["today", "Today"], ["week", "Last 7 days"], ["month", "This month"]];
-const CAMPAIGN_NAME = { approved: "Approved, not completing", application: "Push to Deal" };
+const CAMPAIGN_NAME = { approved: "Approved, not completing", application: "Push to Deal", missed: "Missed callback (sales)", repeat: "Repeat (closed loan)", callback: "Call back" };
 const OUTCOMES = [["will_complete", "Will complete today"], ["call_back", "Call back later"], ["needs_help", "Needs help"], ["not_interested", "Not interested"],
   ["wrong_number", "Wrong number"], ["took_loan", "Took a loan elsewhere"], ["no_answer", "No answer"]];
 const REASONS = [["esign", "E-sign not completed"], ["mandate", "Mandate not completed"], ["bank", "Bank verification not done"], ["offer", "Has not accepted the offer"],
@@ -260,7 +260,7 @@ export function MktCalls() {
     <div className="stack">
       <div className="filters">
         <Period value={f.period} onChange={(v) => set("period", v)} />
-        <select value={f.campaign} onChange={(e) => set("campaign", e.target.value)} aria-label="Campaign"><option value="">Both campaigns</option>{Object.entries(CAMPAIGN_NAME).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
+        <select value={f.campaign} onChange={(e) => set("campaign", e.target.value)} aria-label="Campaign"><option value="">All campaigns</option>{Object.entries(CAMPAIGN_NAME).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
         <select value={f.agent} onChange={(e) => set("agent", e.target.value)} aria-label="Agent"><option value="">All agents</option>{agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
         <select value={f.outcome} onChange={(e) => set("outcome", e.target.value)} aria-label="Outcome">
           <option value="">Any outcome</option>
@@ -300,7 +300,7 @@ export function MktLeads() {
     <div className="stack">
       <div className="filters">
         <input placeholder="Customer name or application id" value={f.q} onChange={(e) => set("q", e.target.value)} aria-label="Search" />
-        <select value={f.campaign} onChange={(e) => set("campaign", e.target.value)} aria-label="Campaign"><option value="">Both campaigns</option>{Object.entries(CAMPAIGN_NAME).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
+        <select value={f.campaign} onChange={(e) => set("campaign", e.target.value)} aria-label="Campaign"><option value="">All campaigns</option>{Object.entries(CAMPAIGN_NAME).map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
         <select value={f.reason} onChange={(e) => set("reason", e.target.value)} aria-label="Stopped at"><option value="">Any step</option>{REASONS.map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select>
         <select value={f.called} onChange={(e) => set("called", e.target.value)} aria-label="Marketing calls"><option value="">All</option><option value="today">Called today</option><option value="never">Never called by Marketing</option></select>
         <a className="ghost" href={`/api/marketing/leads/export.csv?${query()}`}>Download CSV (numbers masked)</a>
@@ -374,7 +374,7 @@ export function MktCampaign({ user }) {
       {error && <p className="error" role="alert">{error}</p>}
       {msg && <p role="status">{msg}</p>}
       <p className="muted small">
-        Two campaigns, each with its own Smartflo list on the 1400 number. Smartflo gives the next customer of a campaign's list to whichever of its agents is free.
+        Each campaign has its own Smartflo list on the 1400 number. Smartflo gives the next customer of a campaign's list to whichever of its agents is free.
         Calling hours {list.window}; at most {list.max_attempts_per_day} attempts a day to a customer.
       </p>
       {!list.enabled && <p className="warn">The dialler is switched off on this server.</p>}
@@ -415,7 +415,7 @@ function CampaignCard({ c, user, onChange, setMsg, setError }) {
   }
   async function createInSmartflo() {
     setError(""); setMsg("");
-    try { const r = await api(`/dialer/smartflo/campaign/${c.key === "approved" ? "marketing" : "marketing_application"}`, { method: "POST" }); setMsg(r.steps.join(" ")); onChange(); }
+    try { const r = await api(`/dialer/smartflo/campaign/${c.dialler_key}`, { method: "POST" }); setMsg(r.steps.join(" ")); onChange(); }
     catch (err) { setError(err.message); }
   }
   return (
