@@ -112,6 +112,13 @@ def callback_enabled():
     return bool(c.active and c.configured)
 
 
+def missed_enabled():
+    """Once the Missed callback campaign is connected to Smartflo and running, a customer with an open case is rung by it, not by the campaign
+    the dropped call came from."""
+    c = campaign("missed")
+    return bool(c.active and c.configured)
+
+
 def dial_log(since):
     """lead id -> the times this customer was rung since `since`, oldest first: the calls an agent's screen saw plus the calls nobody answered
     that Smartflo's call records show (counted once even if both know the call)."""
@@ -214,6 +221,8 @@ def pool(key, now=None):
     closed = MarketingCall.objects.filter(outcome__in=CLOSED, called_at__gte=now - timedelta(days=settings.LOS_RECENT_DAYS)).values("lead_id")
     later = MarketingCall.objects.filter(outcome="call_back", callback_at__gt=now).values("lead_id")
     qs = LosLead.objects.filter(campaign=key, in_pool=True).exclude(pk__in=done).exclude(pk__in=closed).exclude(pk__in=later)
+    if missed_enabled():
+        qs = qs.exclude(mobile__in=LosLead.objects.filter(campaign="missed", in_pool=True).values("mobile"))
     if callback_enabled():
         qs = qs.exclude(pk__in=list(open_callbacks(now))).filter(~Q(pk__in=over_cap) & ~Q(pk__in=talked))      # the Call back campaign rings them
     else:

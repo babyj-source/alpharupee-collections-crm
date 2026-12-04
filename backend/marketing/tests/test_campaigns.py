@@ -1,5 +1,5 @@
 """The three campaigns added to Marketing: Missed callback (sales), Repeat (closed loan) and Call back."""
-from datetime import date, datetime, timedelta
+from datetime import timedelta
 from unittest import mock
 
 from django.utils import timezone
@@ -11,10 +11,17 @@ from marketing.models import AgentCampaign, LeadPush, LosLead, MarketingCall, Un
 from .test_marketing import MarketingBase
 
 
-def inbound(call_id, status, number, when, service="IVR: Main IVR Sales"):
+def dialled(call_id, status, number, when, campaign="CRM Mkt Approved", answered_by_customer=True, agent=False):
+    """An outbound record of a Marketing campaign. answered_by_customer: the call flow has a Customer step Smartflo marks Answered."""
+    flow = [{"type": "init"}, {"type": "Dialer"}, {"type": "Dialer Campaign", "name": campaign}]
+    if answered_by_customer:
+        flow.append({"type": "Customer", "dialst": "Answered"})
+    if agent:
+        flow.append({"type": "Agent", "num": "0707000001"})
+    flow.append({"type": "Hangup"})
     return {"call_id": call_id, "date": timezone.localtime(when).strftime("%Y-%m-%d"), "time": timezone.localtime(when).strftime("%H:%M:%S"),
-            "status": status, "direction": "inbound", "client_number": "+91" + number, "service": service, "description": "Call received",
-            "call_flow": [{"type": "IVR", "name": "Main IVR"}], "dialer_call_details": {}}
+            "status": status, "direction": "outbound", "client_number": "+91" + number, "call_flow": flow, "missed_agents": [],
+            "dialer_call_details": {"campaign_name": campaign}}
 
 
 class MissedCallbackTests(MarketingBase):
@@ -22,28 +29,45 @@ class MissedCallbackTests(MarketingBase):
         client = mock.Mock()
         client.call_records.return_value = {"count": len(recs), "results": recs}
         now = now or timezone.now()
-        return records.pull_missed(client, now - timedelta(hours=3), now)
+        return records.pull(client, now - timedelta(hours=3), now)
 
-    def test_a_missed_sales_call_becomes_a_case_and_other_calls_do_not(self):
+    def test_a_customer_who_answered_but_no_agent_was_free_becomes_a_case(self):
         now = timezone.now()
-        out = self.pull([inbound("m1", "missed", "9810000001", now - timedelta(minutes=20)),
-                         inbound("m2", "missed", "9810000002", now - timedelta(minutes=10), service="IVR: Main IVR CX Support"),
-                         inbound("m3", "answered", "9810000003", now - timedelta(minutes=5))], now)
-        self.assertEqual((out["read"], out["sales"], out["new"]), (3, 2, 1))
+        self.lead("A9", "approved", "offer", "9810000044", "Zoya Khan", now - timedelta(hours=1))
+        AL = LosLead.objects.get(application_id="A9")
+        LosLead.objects.filter(pk=AL.pk).update(offer_amount=5000, offer_product="P3", roi_rate="1", roi_unit="day", tenure_days=14)
+        out = self.pull([dialled("d1", "dropped", "9810000044", now - timedelta(minutes=20)),             # answered, nobody free: a case
+                         dialled("d2", "missed", "9810000055", now - timedelta(minutes=19), answered_by_customer=False),      # did not pick up
+                         dialled("d3", "answered", "9810000066", now - timedelta(minutes=18), agent=True)], now)              # talked to an agent
+        self.assertEqual((out["read"], out["kept"], out["cases"]), (3, 2, 1))
         lead = LosLead.objects.get(campaign="missed")
-        self.assertEqual((lead.mobile, lead.reason, lead.in_pool), ("919810000001", "missed", True))
+        self.assertEqual((lead.mobile, lead.reason, lead.in_pool, lead.name, lead.offer_product), ("919810000044", "missed", True, "Zoya Khan", "P3"))
+        self.assertEqual(float(lead.offer_amount), 5000)
         self.assertLess(abs(lead.last_activity - (now - timedelta(minutes=20))), timedelta(seconds=1))
+        self.assertTrue(UnansweredCall.objects.get(call_id="d1").customer_answered)
+        self.assertFalse(UnansweredCall.objects.get(call_id="d2").customer_answered)
 
-    def test_running_it_again_or_missing_twice_does_not_start_another_case(self):
+    def test_a_customer_who_hung_up_while_waiting_is_also_a_case(self):
         now = timezone.now()
-        recs = [inbound("m1", "missed", "9810000001", now - timedelta(minutes=50)), inbound("m2", "missed", "9810000001", now - timedelta(minutes=20))]
+        self.pull([dialled("d1", "missed", "9810000044", now - timedelta(minutes=20))], now)
+        self.assertEqual(LosLead.objects.filter(campaign="missed").count(), 1)
+
+    def test_running_it_again_or_dropping_twice_does_not_start_another_case(self):
+        now = timezone.now()
+        recs = [dialled("d1", "dropped", "9810000044", now - timedelta(minutes=50)), dialled("d2", "dropped", "9810000044", now - timedelta(minutes=20))]
         self.pull(recs, now)
         self.pull(recs, now)
         self.assertEqual(LosLead.objects.filter(campaign="missed").count(), 1)
 
-    def test_a_customer_who_got_through_later_closes_the_case_and_stays_closed(self):
+    def test_a_call_of_the_missed_callback_campaign_itself_does_not_start_a_new_case(self):
         now = timezone.now()
-        recs = [inbound("m1", "missed", "9810000001", now - timedelta(minutes=50)), inbound("a1", "answered", "9810000001", now - timedelta(minutes=20))]
+        self.pull([dialled("d1", "dropped", "9810000044", now - timedelta(minutes=20), campaign="CRM Mkt Missed Callback")], now)
+        self.assertFalse(LosLead.objects.filter(campaign="missed").exists())
+        self.assertEqual(UnansweredCall.objects.get(call_id="d1").campaign, "missed")
+
+    def test_a_customer_an_agent_spoke_to_later_closes_the_case_and_stays_closed(self):
+        now = timezone.now()
+        recs = [dialled("d1", "dropped", "9810000044", now - timedelta(minutes=50)), dialled("d2", "answered", "9810000044", now - timedelta(minutes=20), agent=True)]
         out = self.pull(recs, now)
         self.assertEqual(out["closed"], 1)
         self.assertFalse(LosLead.objects.get(campaign="missed").in_pool)
@@ -53,16 +77,25 @@ class MissedCallbackTests(MarketingBase):
 
     def test_a_customer_with_an_active_loan_is_not_a_marketing_case(self):
         from loans.models import Loan
-        self.assertTrue(Loan.objects.exists())
-        loan = Loan.objects.first()
-        Loan.objects.filter(pk=loan.pk).update(borrower_mobile="9810000009", operational_status="0")
-        self.pull([inbound("m1", "missed", "9810000009", timezone.now() - timedelta(minutes=5))])
+        Loan.objects.filter(pk=Loan.objects.first().pk).update(borrower_mobile="9810000009", operational_status="0")
+        self.pull([dialled("d1", "dropped", "9810000009", timezone.now() - timedelta(minutes=5))])
         self.assertFalse(LosLead.objects.filter(campaign="missed").exists())
 
-    def test_the_name_comes_from_an_application_the_customer_made(self):
-        self.lead("A9", "approved", "offer", "9810000044", "Zoya Khan", timezone.now() - timedelta(hours=1))
-        self.pull([inbound("m1", "missed", "9810000044", timezone.now() - timedelta(minutes=5))])
-        self.assertEqual(LosLead.objects.get(campaign="missed").name, "Zoya Khan")
+    def test_a_case_goes_stale_after_four_days(self):
+        old = self.lead("MCold", "missed", "missed", "9810000001", "", timezone.now() - timedelta(days=5))
+        self.pull([])
+        old.refresh_from_db()
+        self.assertFalse(old.in_pool)
+
+    def test_while_the_missed_campaign_runs_its_customer_is_not_rung_by_the_source_campaign(self):
+        now = timezone.now()
+        mine = self.lead("A7", "approved", "offer", "9810000077", "Ravi Two", now - timedelta(hours=1))
+        self.pull([dialled("d1", "dropped", "9810000077", now - timedelta(minutes=5))], now)
+        self.assertIn(mine.pk, [l.pk for l in services.pool("approved")])
+        c = services.campaign("missed")
+        Campaign.objects.filter(pk=c.pk).update(smartflo_campaign_id="931", smartflo_list_id="932", active=True)
+        self.assertNotIn(mine.pk, [l.pk for l in services.pool("approved")])
+        self.assertEqual([l.name for l in services.pool("missed")], ["Ravi Two"])
 
     def test_call_plan_at_once_then_two_hours_then_day_three_from_ten(self):
         now = timezone.now()
@@ -264,19 +297,3 @@ class CampaignScreensTests(MarketingBase):
         pop = screen_pop(lead, self.m1)
         self.assertEqual((pop["segment"]["code"], pop["tier"], pop["offer"]["amount"]), ("P1", "P1", None))
 
-
-class InboundReportTests(MarketingBase):
-    def test_the_report_shows_the_number_dialled_and_the_key_pressed_without_full_numbers(self):
-        from io import StringIO
-        from django.core.management import call_command
-        rec = inbound("m1", "missed", "9810000001", timezone.now() - timedelta(hours=1))
-        rec.update({"did_number": "+911400005438", "dtmf_input": "2", "answered_seconds": 0})
-        client = mock.Mock()
-        client.call_records.return_value = {"count": 1, "results": [rec]}
-        out = StringIO()
-        with mock.patch("marketing.management.commands.pull_calls.dv.get_client", return_value=client):
-            call_command("pull_calls", "--inbound-report", stdout=out)
-        text = out.getvalue()
-        self.assertIn("'…5438'", text)
-        self.assertIn("'2'", text)
-        self.assertNotIn("1400005438", text)

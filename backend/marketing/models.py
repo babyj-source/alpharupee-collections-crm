@@ -145,4 +145,5 @@ class UnansweredCall(models.Model):
     lead = models.ForeignKey(LosLead, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     number_last4 = models.CharField(max_length=4, blank=True)
     status = models.CharField(max_length=20)
+    customer_answered = models.BooleanField(default=False, help_text="the customer picked up but no agent took the call (dropped, or hung up while waiting): a Missed callback case")
     at = models.DateTimeField(db_index=True)

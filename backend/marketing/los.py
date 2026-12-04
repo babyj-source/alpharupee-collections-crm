@@ -32,7 +32,7 @@ REASONS = {
     "bank": "Offer accepted, bank verification not done",
     "mandate": "Bank done, mandate (auto-debit) not completed",
     "esign": "E-sign not completed",
-    "missed": "Missed our sales line",
+    "missed": "Answered the dialler, no agent was free",
     "repeat": "Loan closed, invite to apply again",
 }
 CAMPAIGN_OF = {r: "application" for r in ("pan", "aadhaar", "selfie", "details", "details_done")}
@@ -71,7 +71,7 @@ EVENTS = {
     "pan": "pan_abandoned", "aadhaar": "aadhaar_abandoned", "selfie": "selfie_abandoned", "details": "application_details_abandoned",
     "details_done": "application_details_completed", "offer": "loan_offer_displayed", "bank": "disbursement_bank_entry_abandoned",
     "mandate": "mandate_esign_abandoned", "esign": "mandate_esign_abandoned",
-    "missed": "sales_call_missed", "repeat": "loan_closed",
+    "missed": "customer_answered_no_agent", "repeat": "loan_closed",
 }
 LOS_CAMPAIGNS = ("approved", "application")         # the campaigns whose customers come from the LOS; sync_los touches only these
 BATCH = 500
