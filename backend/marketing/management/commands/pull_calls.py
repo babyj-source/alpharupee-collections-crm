@@ -39,7 +39,7 @@ class Command(BaseCommand):
         from collections import Counter
 
         client = dv.get_client()
-        names, status = Counter(), Counter()
+        names, status, dids, keys, talked = Counter(), Counter(), Counter(), Counter(), 0
         for day in range(7):
             end = now - timedelta(days=day)
             payload = client.call_records(timezone.localtime(end - timedelta(days=1)).strftime(records.FMT), timezone.localtime(end).strftime(records.FMT),
@@ -48,7 +48,13 @@ class Command(BaseCommand):
                 flow = [str(f.get("name") or f.get("type")) for f in (it.get("call_flow") or []) if isinstance(f, dict) and f.get("type") not in ("init", "hangup")]
                 names[(str(it.get("service") or ""), str(it.get("department_name") or ""), " > ".join(flow))] += 1
                 status[str(it.get("status"))] += 1
+                dids["…" + records._digits(it.get("did_number"))[-4:]] += 1          # the number the customer dialled, last 4 digits only
+                keys[str(it.get("dtmf_input") or "-")] += 1                         # the key pressed on the IVR menu
+                talked += 1 if (it.get("answered_seconds") or 0) > 0 else 0
         self.stdout.write(f"inbound calls by status: {dict(status)}")
+        self.stdout.write(f"calls with talk time: {talked}")
+        self.stdout.write(f"number dialled: {dict(dids.most_common(10))}")
+        self.stdout.write(f"key pressed: {dict(keys.most_common(12))}")
         self.stdout.write(f"sales words now: {records.sales_words()}")
         for (service, dept, flow), n in names.most_common(25):
             self.stdout.write(f"{n:4d}  service={service!r}  department={dept!r}  flow={flow!r}")
