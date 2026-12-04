@@ -263,3 +263,20 @@ class CampaignScreensTests(MarketingBase):
         lead = self.lead("MC9", "missed", "missed", "9810000001", "", timezone.now())
         pop = screen_pop(lead, self.m1)
         self.assertEqual((pop["segment"]["code"], pop["tier"], pop["offer"]["amount"]), ("P1", "P1", None))
+
+
+class InboundReportTests(MarketingBase):
+    def test_the_report_shows_the_number_dialled_and_the_key_pressed_without_full_numbers(self):
+        from io import StringIO
+        from django.core.management import call_command
+        rec = inbound("m1", "missed", "9810000001", timezone.now() - timedelta(hours=1))
+        rec.update({"did_number": "+911400005438", "dtmf_input": "2", "answered_seconds": 0})
+        client = mock.Mock()
+        client.call_records.return_value = {"count": 1, "results": [rec]}
+        out = StringIO()
+        with mock.patch("marketing.management.commands.pull_calls.dv.get_client", return_value=client):
+            call_command("pull_calls", "--inbound-report", stdout=out)
+        text = out.getvalue()
+        self.assertIn("'…5438'", text)
+        self.assertIn("'2'", text)
+        self.assertNotIn("1400005438", text)
