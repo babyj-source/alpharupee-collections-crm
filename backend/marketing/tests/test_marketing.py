@@ -520,7 +520,7 @@ class RecordsTests(MarketingBase):
         client = mock.Mock()
         client.call_records.return_value = {"count": 4, "results": recs}
         out = records.pull(client, timezone.now() - timedelta(hours=2))
-        self.assertEqual(out, {"read": 4, "kept": 2})
+        self.assertEqual(out, {"read": 4, "kept": 2, "cases": 0, "closed": 0})
         a = UnansweredCall.objects.get(call_id="a")
         self.assertEqual((a.campaign, a.agent_id, a.lead_id, a.number_last4), ("approved", self.m1.pk, self.ap2.pk, "2222"))
         d = UnansweredCall.objects.get(call_id="d")
@@ -534,7 +534,7 @@ class RecordsTests(MarketingBase):
         page2 = {"count": 201, "results": [self.record("last", "CRM Mkt Approved", "missed")]}
         client = mock.Mock()
         client.call_records.side_effect = [page1, page2]
-        self.assertEqual(records.pull(client, timezone.now() - timedelta(hours=1)), {"read": 201, "kept": 1})
+        self.assertEqual(records.pull(client, timezone.now() - timedelta(hours=1)), {"read": 201, "kept": 1, "cases": 0, "closed": 0})
 
     def test_a_failed_chunk_does_not_lose_the_others(self):
         from dialer.smartflo import SmartfloError
