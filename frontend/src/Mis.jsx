@@ -72,6 +72,8 @@ export default function Mis() {
         </table>
       </section>
 
+      <CallerIds days={days} />
+
       <div className="kpis" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
         <section className="card">
           <h2>Call outcomes</h2>
@@ -104,6 +106,88 @@ export default function Mis() {
         Collection efficiency (money actually received) is not shown: repayments are not synced from the LMS yet.
       </p>
     </div>
+  );
+}
+
+const TEAMS = [["collections", "Collections"], ["marketing", "Marketing"], ["", "Both"]];
+const mins = (sec) => (sec ? `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s` : "—");
+const when = (t) => (t ? new Date(t).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
+
+// Connectivity of each caller ID (the number the customer sees), from Smartflo's call records: calls placed and calls the customer picked up.
+function CallerIds({ days }) {
+  const [team, setTeam] = useState("collections");
+  const [c, setC] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    setC(null); setError("");
+    api(`/mis/caller-ids?days=${days}&team=${team}`).then(setC).catch((e) => setError(e.message));
+  }, [days, team]);
+  const ids = c ? c.caller_ids.map((x) => x.caller_id) : [];
+  return (
+    <section className="card scroll">
+      <div className="row" style={{ padding: "0 10px" }}>
+        <h2 style={{ margin: 0 }}>Connectivity by caller ID</h2>
+        <span className="grow" />
+        {TEAMS.map(([v, l]) => <button key={v || "both"} className={team === v ? "tab on" : "tab"} onClick={() => setTeam(v)}>{l}</button>)}
+      </div>
+      {error && <p className="error" role="alert" style={{ padding: "0 10px" }}>{error}</p>}
+      {!c && !error && <p className="muted" style={{ padding: "0 10px" }}>Loading…</p>}
+      {c && (
+        <>
+          <table>
+            <thead><tr><th>Caller ID</th><th>Smartflo account</th><th className="r">Dialled</th><th className="r">Customer picked up</th><th className="r">Connect rate</th><th className="r">Taken by an agent</th><th className="r">Agent rate</th><th className="r">Avg talk</th></tr></thead>
+            <tbody>
+              {c.caller_ids.map((x) => (
+                <tr key={`${x.account}-${x.caller_id}`}>
+                  <td><strong>{x.caller_id}</strong></td><td>{x.account_label}</td><td className="r">{num(x.dialled)}</td><td className="r">{num(x.picked)}</td>
+                  <td className="r"><strong>{pct(x.connect_rate)}</strong></td><td className="r">{num(x.agent_answered)}</td><td className="r">{pct(x.agent_rate)}</td><td className="r">{mins(x.avg_talk_seconds)}</td>
+                </tr>
+              ))}
+              {c.caller_ids.length === 0 && <tr><td colSpan="8" className="muted">No calls read from Smartflo for this period yet.</td></tr>}
+            </tbody>
+          </table>
+          {c.by_campaign.length > 0 && (
+            <details style={{ padding: "6px 10px" }}>
+              <summary>By campaign</summary>
+              <table>
+                <thead><tr><th>Caller ID</th><th>Campaign</th><th className="r">Dialled</th><th className="r">Customer picked up</th><th className="r">Connect rate</th><th className="r">Taken by an agent</th></tr></thead>
+                <tbody>
+                  {c.by_campaign.map((x) => (
+                    <tr key={`${x.caller_id}-${x.campaign}`}>
+                      <td>{x.caller_id}</td><td>{x.campaign}</td><td className="r">{num(x.dialled)}</td><td className="r">{num(x.picked)}</td><td className="r">{pct(x.connect_rate)}</td><td className="r">{num(x.agent_answered)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </details>
+          )}
+          {ids.length > 0 && (
+            <details style={{ padding: "6px 10px" }} open={days !== "1"}>
+              <summary>Connect rate per day</summary>
+              <table>
+                <thead><tr><th>Day</th>{ids.map((id) => <th key={id} className="r">{id}</th>)}</tr></thead>
+                <tbody>
+                  {[...c.daily].reverse().map((d) => (
+                    <tr key={d.date}>
+                      <td>{day(d.date)}</td>
+                      {ids.map((id) => {
+                        const v = d.by_caller_id[id];
+                        return <td key={id} className="r">{v ? `${pct(v.connect_rate)} · ${num(v.dialled)}` : <span className="muted">—</span>}</td>;
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="muted small">Each cell: customers who picked up ÷ calls dialled, then the number of calls.</p>
+            </details>
+          )}
+          <p className="muted small" style={{ padding: "0 10px" }}>
+            Dialled = every call the dialler placed from that number. Customer picked up = the customer answered, whether or not an agent was free to take the call. Connect rate = picked up ÷ dialled:
+            a number whose rate falls far below the others is not being answered (for example flagged as spam). Read from Smartflo every 5 minutes{c.as_of ? `, newest call ${when(c.as_of)}` : ""}.
+          </p>
+        </>
+      )}
+    </section>
   );
 }
 
