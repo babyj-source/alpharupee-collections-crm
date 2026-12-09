@@ -4,6 +4,7 @@ from unittest import mock
 
 from django.utils import timezone
 
+from dialer import views as dv
 from dialer.models import Campaign
 from marketing import records, repeat, services
 from marketing.models import AgentCampaign, LeadPush, LosLead, MarketingCall, UnansweredCall
@@ -297,3 +298,68 @@ class CampaignScreensTests(MarketingBase):
         pop = screen_pop(lead, self.m1)
         self.assertEqual((pop["segment"]["code"], pop["tier"], pop["offer"]["amount"]), ("P1", "P1", None))
 
+
+
+class ListResetTests(MarketingBase):
+    """marketing_list_reset: empty the Smartflo list of a campaign and send the CRM's own customers again."""
+
+    def run_cmd(self, *args, leads=None):
+        from io import StringIO
+        from django.core.management import call_command
+        client = mock.Mock()
+        state = {"leads": list(leads if leads is not None else [])}
+        client.list_leads.side_effect = lambda list_id, **k: [dict(x) for x in state["leads"]]
+
+        def delete(list_id, field, ids):
+            state["leads"] = [x for x in state["leads"] if x["lead_id"] not in ids]
+        client.delete_leads.side_effect = delete
+        out = StringIO()
+        with mock.patch.object(dv, "get_client", return_value=client), mock.patch.object(dv, "enabled", return_value=True), \
+                mock.patch("marketing.management.commands.marketing_list_reset.sleep"):
+            call_command("marketing_list_reset", "approved", *args, stdout=out)
+        return client, out.getvalue()
+
+    def entries(self):
+        # two customers this CRM holds (A1, A2) and two it does not (another environment's)
+        return [{"lead_id": f"L{i}", "field_0": "9", "field_2": app, "call_count": 0, "dial_status": "", "available_at": ""} for i, app in enumerate(["A1", "A2", "U-9", "U-8"])]
+
+    def test_without_clear_it_only_counts(self):
+        client, text = self.run_cmd(leads=self.entries())
+        self.assertIn("4 entries in the Smartflo list", text)
+        self.assertIn("2 are customers this CRM holds, 2 are not in this CRM", text)
+        self.assertIn("Nothing was changed", text)
+        client.delete_leads.assert_not_called()
+        client.bulk_add_leads.assert_not_called()
+
+    def test_clear_empties_the_list_forgets_todays_sends_and_sends_the_pool_again(self):
+        LeadPush.objects.create(campaign=self.camp, lead=self.ap1, pushed_on=timezone.localdate())
+        LeadPush.objects.create(campaign=self.camp2, lead=self.pd1, pushed_on=timezone.localdate())      # another campaign: untouched
+        client, text = self.run_cmd("--clear", leads=self.entries())
+        self.assertIn("removed 4 entries", text)
+        self.assertIn("forgot 1 of today's sends", text)
+        self.assertEqual(client.delete_leads.call_args[0][1], "lead_id")
+        sent = [r["field_2"] for c in client.bulk_add_leads.call_args_list for r in c[0][1]]
+        self.assertEqual(sorted(sent), ["A1", "A2", "A3"])                 # the whole Approved pool, A1 included
+        self.assertEqual(LeadPush.objects.filter(campaign=self.camp2).count(), 1)
+        self.assertEqual(LeadPush.objects.filter(campaign=self.camp).count(), 3)
+
+    def test_no_push_leaves_sending_to_the_button(self):
+        client, text = self.run_cmd("--clear", "--no-push", leads=self.entries())
+        client.bulk_add_leads.assert_not_called()
+        self.assertIn("Not sending", text)
+
+    def test_it_refuses_while_agents_are_signed_in(self):
+        from django.core.management.base import CommandError
+        from dialer.models import DialerSession
+        DialerSession.objects.create(user=self.m1, campaign=self.camp, token_enc="x", token_expires_at=timezone.now() + timedelta(hours=1))
+        with self.assertRaises(CommandError):
+            self.run_cmd("--clear", leads=self.entries())
+        client, text = self.run_cmd("--clear", "--force", leads=self.entries())
+        self.assertIn("removed 4 entries", text)
+
+    def test_unknown_campaign_and_unset_ids(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        with self.assertRaises(CommandError):
+            call_command("marketing_list_reset", "nonsense", stdout=StringIO())
