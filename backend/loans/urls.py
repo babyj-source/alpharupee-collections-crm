@@ -25,6 +25,7 @@ urlpatterns = [
     path("priority", priority.PriorityView.as_view()),
     path("priority/weights", priority.WeightsView.as_view()),
     path("mis", mis.MisView.as_view()),
+    path("mis/caller-ids", mis.CallerIdView.as_view()),
     path("performance", reports.PerformanceView.as_view()),
     path("audit", reports.AuditView.as_view()),
     path("scripts", reports.ScriptListView.as_view()),

@@ -95,6 +95,22 @@ def agent_rows(start, today):
     return rows
 
 
+class CallerIdView(APIView):
+    """Connectivity per caller ID (the number the customer saw), from Smartflo's call records: how many calls were placed from each number and how
+    many the customer picked up. `team` = collections, marketing, or empty for both."""
+
+    permission_classes = [IsHead]
+
+    def get(self, request):
+        from dialer import callstats
+
+        days = PERIODS.get(request.query_params.get("days", "30"), 30)
+        team = request.query_params.get("team", "collections")
+        today = timezone.localdate()
+        return Response({"period": {"days": days, "from": period_start(today, days).date(), "to": today}, "team": team,
+                         **callstats.report(period_start(today, days), today, team)})
+
+
 class MisView(APIView):
     permission_classes = [IsHead]
 

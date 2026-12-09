@@ -28,3 +28,9 @@ The second account appears on the screens only once its token is set. `alt-off` 
 
 ## Not verified against the live Smartflo
 The change of a running campaign's outgoing number uses `PUT /v1/dialer/campaign/<id>` with `outbound_caller_id: [<number id>]` (the same field used when the campaign is created). If Smartflo refuses it the screen says so and the CRM keeps the choice; change the number in Smartflo too, or ask for the field name.
+
+## Connectivity per caller ID (MIS)
+- `manage.py pull_calls` (the existing 5-minute timer) now also keeps every outbound dialler call of each Smartflo account as a `CallStat` row: account, caller ID (the number the customer saw), campaign, team, whether the customer picked up, whether an agent took the call, talk seconds. The customer's number is not kept.
+- MIS > "Connectivity by caller ID" (`GET /api/mis/caller-ids?days=&team=`): per caller ID the calls dialled, customers who picked up, connect rate (picked up / dialled), calls taken by an agent, average talk time; also by campaign and per day; team switch Collections / Marketing / Both.
+- First time on a server, fill the past: `cd /opt/crm/current/backend && set -a && . /opt/crm/shared/.env && set +a && /opt/crm/current/venv/bin/python manage.py pull_calls --days 30`.
+- Retention is not limited yet (about 1,400 rows a day).
