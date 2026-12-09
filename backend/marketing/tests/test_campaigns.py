@@ -363,3 +363,55 @@ class ListResetTests(MarketingBase):
         from django.core.management.base import CommandError
         with self.assertRaises(CommandError):
             call_command("marketing_list_reset", "nonsense", stdout=StringIO())
+
+
+class ListResetLagTests(MarketingBase):
+    """Smartflo goes on showing entries after it has deleted them, and refuses a second delete of them."""
+
+    def test_it_waits_for_the_list_to_settle_and_goes_on_until_it_is_empty(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from dialer.smartflo import SmartfloError
+        entries = [{"lead_id": f"L{i:03d}", "field_0": "9", "field_2": f"U-{i}", "call_count": 0, "dial_status": "", "available_at": ""} for i in range(250)]
+        state = {"alive": list(entries), "deleted": set(), "stale_reads": 2}
+        client = mock.Mock()
+
+        def list_leads(list_id, **k):
+            if state["stale_reads"] > 0 and state["deleted"]:      # right after a delete Smartflo still shows what it deleted
+                state["stale_reads"] -= 1
+                return [dict(x) for x in entries if x["lead_id"] in state["deleted"]][:100]
+            return [dict(x) for x in state["alive"]][:100]            # no next-page: always the first 100
+
+        def delete(list_id, field, ids):
+            if any(i in state["deleted"] for i in ids):
+                raise SmartfloError("Invalid or Deleted Data")
+            state["deleted"].update(ids)
+            state["alive"] = [x for x in state["alive"] if x["lead_id"] not in state["deleted"]]
+            state["stale_reads"] = 2
+
+        client.list_leads.side_effect = list_leads
+        client.delete_leads.side_effect = delete
+        out = StringIO()
+        with mock.patch.object(dv, "get_client", return_value=client), mock.patch.object(dv, "enabled", return_value=True), \
+                mock.patch("marketing.management.commands.marketing_list_reset.sleep"):
+            call_command("marketing_list_reset", "approved", "--clear", "--no-push", stdout=out)
+        self.assertEqual(state["alive"], [])
+        self.assertIn("removed 250 entries", out.getvalue())
+        self.assertIn("at least 100 entries", out.getvalue())
+        client.delete_lead.assert_not_called()
+
+    def test_a_second_delete_that_smartflo_calls_already_done_is_not_an_error(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from dialer.smartflo import SmartfloError
+        entries = [{"lead_id": f"L{i}", "field_0": "9", "field_2": f"U-{i}", "call_count": 0, "dial_status": "", "available_at": ""} for i in range(3)]
+        client = mock.Mock()
+        client.list_leads.return_value = [dict(x) for x in entries]
+        client.delete_leads.side_effect = SmartfloError("Invalid or Deleted Data")
+        out = StringIO()
+        with mock.patch.object(dv, "get_client", return_value=client), mock.patch.object(dv, "enabled", return_value=True), \
+                mock.patch("marketing.management.commands.marketing_list_reset.sleep"):
+            call_command("marketing_list_reset", "approved", "--clear", "--no-push", stdout=out)
+        self.assertIn("removed 0 entries", out.getvalue())          # nothing is counted as removed twice
+        client.delete_lead.assert_not_called()                      # and 'already deleted' does not start deleting one by one
+        self.assertNotIn("Smartflo refused", out.getvalue())
