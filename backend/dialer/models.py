@@ -17,6 +17,7 @@ class Campaign(models.Model):
     team = models.CharField(max_length=12, default="collections", db_index=True,
                             help_text="collections or marketing. A Marketing campaign is run from the Marketing screens, never from the Collections ones")
     caller_id = models.CharField(max_length=20, blank=True, help_text="the number the customer sees for this campaign (digits). Empty = the server's SMARTFLO_CALLER_ID")
+    account = models.CharField(max_length=10, default="main", help_text="the Smartflo account this campaign dials from (main = the 1600 account, alt = the second account). The Head can switch it")
     per_agent = models.BooleanField(default=False, help_text="each agent gets a Smartflo campaign and lead list of their own (made on their first start), so agents never ring each other's customers")
     last_pushed_at = models.DateTimeField(null=True, blank=True)
     last_pushed_count = models.IntegerField(default=0)
@@ -45,18 +46,48 @@ class AgentRoute(models.Model):
     smartflo_campaign_id = models.CharField(max_length=20)
     smartflo_list_id = models.CharField(max_length=20)
     smartflo_name = models.CharField(max_length=80, help_text="the campaign's name in Smartflo")
+    account = models.CharField(max_length=10, default="main", help_text="the Smartflo account the campaign and list were made in")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["campaign", "user"], name="uniq_agent_route")]
+        constraints = [models.UniqueConstraint(fields=["campaign", "user", "account"], name="uniq_agent_route_account")]
+
+
+class CampaignSlot(models.Model):
+    """The Smartflo campaign and lead-list ids a CRM campaign has in an account it is NOT on right now. When the Head switches the campaign
+    to another account, the ids it had there come back from here, so switching back does not make a second copy in Smartflo."""
+
+    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE, related_name="slots")
+    account = models.CharField(max_length=10)
+    smartflo_campaign_id = models.CharField(max_length=20, blank=True)
+    smartflo_list_id = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["campaign", "account"], name="uniq_campaign_slot")]
+
+
+class AccountLogin(models.Model):
+    """How a CRM agent is known in the SECOND Smartflo account (its own login id and agent number). The first account's are on DialerProfile."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="account_logins")
+    account = models.CharField(max_length=10)
+    login_id = models.CharField(max_length=120, blank=True)
+    agent_number = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["user", "account"], name="uniq_account_login")]
 
 
 class DispositionMap(models.Model):
     """CRM call outcome -> Smartflo disposition status id (needed to release the agent for the next call)."""
 
-    crm_code = models.CharField(max_length=30, unique=True)
+    crm_code = models.CharField(max_length=30)
+    account = models.CharField(max_length=10, default="main", help_text="each Smartflo account has its own outcome list and ids")
     smartflo_status_id = models.CharField(max_length=20, blank=True)
     smartflo_code = models.CharField(max_length=10, blank=True, help_text="the outcome's short code in Smartflo (5 letters at most)")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["account", "crm_code"], name="uniq_disposition_account")]
 
 
 class DialerProfile(models.Model):

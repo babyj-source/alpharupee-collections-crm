@@ -11,7 +11,8 @@ from loans.workflow import DISPOSITIONS
 
 from django.conf import settings
 
-from .models import Campaign, DialerProfile, DispositionMap, SmartfloSetting
+from . import accounts
+from .models import AccountLogin, Campaign, DialerProfile, DispositionMap, SmartfloSetting
 from .smartflo import SmartfloError, find_id, walk_dicts
 
 LEAD_FIELDS = ["Phone Number", "Name", "Account ID"]   # field_0, field_1, field_2 as pushed by pools.lead_pairs
@@ -79,12 +80,23 @@ def apply_dial_rules_everywhere(camp, client):
     if camp.smartflo_campaign_id:
         apply_dial_rules(camp, client)
         done += 1
-    for route in camp.routes.all():
+    for route in camp.routes.filter(account=camp.account):
         client.update_campaign(route.smartflo_campaign_id, {k: CAMPAIGN_DEFAULTS[k] for k in RULE_KEYS})
         done += 1
     if not done:
         raise SetupError("This campaign is not connected to Smartflo yet.")
     return done
+
+
+def apply_caller_id(camp, client):
+    """Tell Smartflo which outgoing number the campaign (and every agent's own campaign made for it) dials from: the campaign's own number if the
+    Head chose one, else the account's default. Returns how many Smartflo campaigns were updated; raises SetupError if the number is not on the
+    account or nothing is connected yet (then the number is simply used when the campaign is made)."""
+    did = caller_did_id(client, camp.caller_id, camp.account)
+    ids = ([camp.smartflo_campaign_id] if camp.smartflo_campaign_id else []) + [r.smartflo_campaign_id for r in camp.routes.filter(account=camp.account)]
+    for cid in ids:
+        client.update_campaign(cid, {"outbound_caller_id": [str(did)]})
+    return len(ids)
 
 
 def apply_dial_rules(camp, client):
@@ -111,8 +123,12 @@ def _put(key, value):
     SmartfloSetting.objects.update_or_create(key=key, defaults={"value": str(value)})
 
 
-def outcome_list_id():
-    return _get("disposition_list_id")
+def _list_key(account):
+    return "disposition_list_id" if accounts.clean(account) == accounts.MAIN else f"disposition_list_id_{accounts.clean(account)}"
+
+
+def outcome_list_id(account="main"):
+    return _get(_list_key(account))
 
 
 def _smartflo_users(client):
@@ -129,8 +145,10 @@ def users_for_screen(client):
     return out
 
 
-def provision_outcomes(client):
-    """Make the 'CRM call outcomes' list in Smartflo, add the 11 outcomes, and save each outcome's Smartflo id."""
+def provision_outcomes(client, account="main"):
+    """Make the 'CRM call outcomes' list in Smartflo, add the 11 outcomes, and save each outcome's Smartflo id. Every Smartflo account has
+    its own list and its own ids, so this is run for each account the CRM dials from."""
+    account = accounts.clean(account)
     steps = []
     listing = client.list_disposition_lists()
     list_id = find_id(listing, name=OUTCOME_LIST)
@@ -143,13 +161,13 @@ def provision_outcomes(client):
             raise SetupError("Smartflo created the outcomes list but did not say which id it has. Open Smartflo, copy the list id, "
                              "and ask IT to store it, or enter each outcome id by hand in the table.")
         steps.append("Created the outcomes list in Smartflo.")
-    _put("disposition_list_id", list_id)
+    _put(_list_key(account), list_id)
 
     existing = client.list_disposition_lists()
     added, missing = 0, []
     for code, (label, _g, _s) in DISPOSITIONS.items():
         name, plain = smartflo_outcome(code)
-        DispositionMap.objects.update_or_create(crm_code=code, defaults={"smartflo_code": plain})   # the codes are kept in the CRM too
+        DispositionMap.objects.update_or_create(crm_code=code, account=account, defaults={"smartflo_code": plain})   # the codes are kept in the CRM too
         if find_id(existing, name=name, code=plain) or find_id(existing, name=label, code=code):
             continue
         try:
@@ -185,7 +203,7 @@ def provision_outcomes(client):
                 sid = str(d["id"])
                 break
         if sid and sid.isdigit():
-            DispositionMap.objects.update_or_create(crm_code=code, defaults={"smartflo_status_id": sid})
+            DispositionMap.objects.update_or_create(crm_code=code, account=account, defaults={"smartflo_status_id": sid})
             mapped += 1
         else:
             missing.append(name)
@@ -198,16 +216,18 @@ def provision_outcomes(client):
     return {"list_id": list_id, "steps": steps, "mapped": mapped, "missing": missing}
 
 
-def caller_did_id(client, number=""):
+def caller_did_id(client, number="", account=None):
     """The id Smartflo uses for the outgoing number (campaigns take the id, not the number). A campaign with a caller ID of its own (`number`,
     Marketing's) looks that number up in the account's list. Otherwise SMARTFLO_CALLER_DID_ID wins if set, else the account's number list is
     searched for SMARTFLO_CALLER_ID."""
+    account = accounts.clean(account or getattr(client, "account", accounts.MAIN))
     number = "".join(c for c in str(number or "") if c.isdigit())
-    if not number and settings.SMARTFLO_CALLER_DID_ID:
-        return str(settings.SMARTFLO_CALLER_DID_ID)
-    if not number and not settings.SMARTFLO_CALLER_ID:
-        raise SetupError("The outgoing number is not set on the server (SMARTFLO_CALLER_ID). Ask IT to run set-smartflo.sh caller <number>.")
-    want = number or "".join(c for c in settings.SMARTFLO_CALLER_ID if c.isdigit())
+    if not number and accounts.did_id(account):
+        return str(accounts.did_id(account))
+    if not number and not accounts.caller_id(account):
+        raise SetupError("The outgoing number is not set on the server for this account (SMARTFLO_CALLER_ID, or SMARTFLO_ALT_CALLER_ID for the second account). "
+                         "Ask IT to run set-smartflo.sh caller <number>, or choose a number for the campaign.")
+    want = number or "".join(c for c in accounts.caller_id(account) if c.isdigit())
     items = [d for d in walk_dicts(client.list_my_numbers()) if d.get("id") not in (None, "") and ("did" in d or "alias" in d)]
     for d in items:
         for field in ("did", "alias", "name"):
@@ -215,8 +235,21 @@ def caller_did_id(client, number=""):
             if have and (have == want or have.endswith(want) or want.endswith(have) and len(have) >= 8):
                 return str(d["id"])
     shown = ", ".join(f"{d.get('did') or d.get('alias') or d.get('name')} (id {d['id']})" for d in items[:8]) or "none returned"
-    raise SetupError(f"The outgoing number {number or settings.SMARTFLO_CALLER_ID} was not found in Smartflo's number list. Numbers on the account: {shown}. "
+    raise SetupError(f"The outgoing number {number or accounts.caller_id(account)} was not found in Smartflo's number list. Numbers on the account: {shown}. "
                      "If one of these is the right one, ask IT to run set-smartflo.sh did <id>.")
+
+
+def numbers_for_screen(client):
+    """The outgoing numbers on a Smartflo account, as [{"id", "number"}], so the Head can pick one for a campaign."""
+    out, seen = [], set()
+    for d in walk_dicts(client.list_my_numbers()):
+        if d.get("id") in (None, "") or not ("did" in d or "alias" in d):
+            continue
+        number = "".join(c for c in str(d.get("did") or d.get("alias") or d.get("name") or "") if c.isdigit())
+        if number and number not in seen:
+            seen.add(number)
+            out.append({"id": str(d["id"]), "number": number})
+    return out
 
 
 def campaign_body(camp, list_id, disposition_list_id, agent_ids, did_id, name=None):
@@ -236,20 +269,24 @@ def provision_campaign(camp, client):
     if camp.configured:
         raise SetupError("This campaign already has its Smartflo ids.")
     steps = []
-    dlist = outcome_list_id()
+    acct = camp.account
+    dlist = outcome_list_id(acct)
     if not dlist:
         # Smartflo wants an outcome list on every campaign and an outcome for every answered call. The agent still saves the outcome
         # once, on the CRM customer page; the CRM passes it on. So the list is made here, without a separate step for the Admin.
-        out = provision_outcomes(client)
+        out = provision_outcomes(client, acct)
         dlist = out["list_id"]
         steps.extend(out["steps"])
     roles = [Role.MKT_AGENT] if camp.team == "marketing" else [Role.AGENT, Role.HEAD, Role.ADMIN]    # each team's campaign carries only that team's agents
-    profiles = {p.smartflo_email.strip().lower(): p for p in DialerProfile.objects.exclude(smartflo_email="")
-                if User.objects.filter(pk=p.user_id, is_active=True, role__in=roles).exists()}
+    if acct == accounts.MAIN:
+        logins = [(p.user_id, p.smartflo_email) for p in DialerProfile.objects.exclude(smartflo_email="")]
+    else:
+        logins = [(p.user_id, p.login_id) for p in AccountLogin.objects.filter(account=acct).exclude(login_id="")]
+    profiles = {login.strip().lower(): uid for uid, login in logins if User.objects.filter(pk=uid, is_active=True, role__in=roles).exists()}
     agent_ids = sorted({int(d["id"]) for d in _smartflo_users(client) if str(d.get("login_id", "")).strip().lower() in profiles
                         and str(d.get("id", "")).isdigit()})
     if not agent_ids:
-        raise SetupError("No CRM agent could be matched to a Smartflo user. Fill in each agent's Smartflo login id under Setup first.")
+        raise SetupError("No CRM agent could be matched to a Smartflo user in this account. Fill in each agent's Smartflo login id for it under Setup first.")
 
     list_name = clean_name(camp.label, "CRM", SMARTFLO_NAME_MAX)
     list_id = camp.smartflo_list_id or find_id(client.list_lead_lists(), name=list_name)
@@ -272,7 +309,7 @@ def provision_campaign(camp, client):
     if cid:
         steps.append("A Smartflo campaign with this name already exists; using it.")
     else:
-        body = campaign_body(camp, list_id, dlist, agent_ids, caller_did_id(client, camp.caller_id))
+        body = campaign_body(camp, list_id, dlist, agent_ids, caller_did_id(client, camp.caller_id, acct))
         try:
             client.create_campaign(body)
         except SmartfloError as exc:
@@ -298,19 +335,20 @@ def provision_agent_route(camp, user, client):
     their ids. Safe to run again: whatever already exists in Smartflo under the agent's name is used, not made twice."""
     from .models import AgentRoute
 
-    route = AgentRoute.objects.filter(campaign=camp, user=user).first()
+    acct = camp.account
+    route = AgentRoute.objects.filter(campaign=camp, user=user, account=acct).first()
     if route:
         return route
-    profile = DialerProfile.objects.filter(user=user).first()
+    profile = accounts.profile_for(user, acct)
     if not (profile and profile.smartflo_email.strip()):
-        raise SetupError("Your Smartflo login id is not set up yet. Ask the Admin to add it under Campaigns, Setup.")
+        raise SetupError(accounts.not_ready_text(acct))
     want = profile.smartflo_email.strip().lower()
     agent = next((d for d in _smartflo_users(client) if str(d.get("login_id", "")).strip().lower() == want and str(d.get("id", "")).isdigit()), None)
     if agent is None:
         raise SetupError("Smartflo has no user with your login id. Ask the Admin to check it under Campaigns, Setup.")
-    dlist = outcome_list_id()
+    dlist = outcome_list_id(acct)
     if not dlist:
-        dlist = provision_outcomes(client)["list_id"]
+        dlist = provision_outcomes(client, acct)["list_id"]
     name = agent_route_name(camp, user)
     list_id = find_id(client.list_lead_lists(), name=name)
     if not list_id:
@@ -324,10 +362,10 @@ def provision_agent_route(camp, user, client):
     cid = find_id(client.list_campaigns(), name=name)
     if not cid:
         try:
-            client.create_campaign(campaign_body(camp, list_id, dlist, [int(agent["id"])], caller_did_id(client), name=name))
+            client.create_campaign(campaign_body(camp, list_id, dlist, [int(agent["id"])], caller_did_id(client, camp.caller_id, acct), name=name))
         except SmartfloError as exc:
             raise SetupError(f"Smartflo would not create your campaign. {exc}") from exc
         cid = find_id(client.list_campaigns(), name=name)
         if not cid:
             raise SetupError("Smartflo made your campaign but did not say which id it has. Ask the Admin to look in Smartflo.")
-    return AgentRoute.objects.create(campaign=camp, user=user, smartflo_campaign_id=str(cid), smartflo_list_id=str(list_id), smartflo_name=name)
+    return AgentRoute.objects.create(campaign=camp, user=user, smartflo_campaign_id=str(cid), smartflo_list_id=str(list_id), smartflo_name=name, account=acct)

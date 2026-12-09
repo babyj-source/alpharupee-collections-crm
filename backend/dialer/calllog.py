@@ -19,7 +19,7 @@ from accounts.models import audit
 from accounts.permissions import IsHead
 from loans.models import ACTIVE_Q, Activity, Loan
 
-from . import views as v
+from . import accounts, views as v
 from .smartflo import SmartfloError, last10
 
 PAGE = 50
@@ -136,7 +136,8 @@ class CallLogView(APIView):
         call_type = {"answered": "c", "missed": "m"}.get(p.get("status"))
         direction = p.get("direction") if p.get("direction") in ("inbound", "outbound") else None
         try:
-            payload = v.get_client().call_records(start.strftime(FMT), now.strftime(FMT), page=page, limit=PAGE, call_type=call_type, direction=direction)
+            payload = v.get_client(accounts.clean(p.get("account"))).call_records(start.strftime(FMT), now.strftime(FMT), page=page, limit=PAGE,
+                                                                                      call_type=call_type, direction=direction)
         except SmartfloError as exc:
             return v.bad(f"Smartflo refused the request. {exc}", 502)
         count, rows = parse_records(payload)
@@ -165,12 +166,24 @@ class RecordingView(APIView):
         if not v.enabled():
             return v.bad("Smartflo is switched off on this server, or no token is set.")
         now = timezone.localtime()
-        try:
-            payload = v.get_client().call_records((now - timedelta(days=90)).strftime(FMT), now.strftime(FMT), call_id=call_id, limit=1)
-        except SmartfloError as exc:
-            return v.bad(f"Smartflo refused the request. {exc}", 502)
-        d = payload if isinstance(payload, dict) else {}
-        items = d.get("results") if isinstance(d.get("results"), list) else []
+        # A call id exists in one Smartflo account only: look in the account the screen named, else in each account that is set up.
+        wanted = request.data.get("account")
+        payload, items = None, []
+        for acct in ([accounts.clean(wanted)] if wanted else accounts.available()):
+            if not v.enabled(acct):
+                continue
+            try:
+                payload = v.get_client(acct).call_records((now - timedelta(days=90)).strftime(FMT), now.strftime(FMT), call_id=call_id, limit=1)
+            except SmartfloError as exc:
+                if acct == accounts.available()[-1] or wanted:
+                    return v.bad(f"Smartflo refused the request. {exc}", 502)
+                continue
+            d = payload if isinstance(payload, dict) else {}
+            items = d.get("results") if isinstance(d.get("results"), list) else []
+            if any(isinstance(i, dict) and str(i.get("call_id")) == call_id for i in items):
+                break
+        if payload is None:
+            return v.bad("Smartflo is switched off on this server, or no token is set.")
         _count, parsed = parse_records({"results": [i for i in items if isinstance(i, dict) and str(i.get("call_id")) == call_id]})
         if not _crm_rows(parsed):
             return v.bad("That call was not placed or taken in the CRM.", 404)

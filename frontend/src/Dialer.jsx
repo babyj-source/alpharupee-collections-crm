@@ -128,6 +128,11 @@ export default function Dialer() {
 
   if (!status) return <p className="muted">Loading…</p>;
   const s = session;
+  // The login id an agent needs depends on the Smartflo account the chosen campaign dials from (the 1600 account or the second one).
+  const picked = pools.find((p) => p.key === campaign);
+  const byAccount = status.agent_ready_by_account || {};
+  const several = Object.keys(byAccount).length > 1;
+  const loginOk = picked && byAccount[picked.account] !== undefined ? byAccount[picked.account] : status.agent_ready;
 
   return (
     <div className="stack">
@@ -139,7 +144,7 @@ export default function Dialer() {
           <section className="card">
             <h2>Campaigns</h2>
             {!status.enabled && <p className="error">The dialler is switched off on this server.</p>}
-            {status.enabled && !status.agent_ready && <p className="error">Your Smartflo login id is not set up yet. Ask the Admin to add it under Campaigns, Setup.</p>}
+            {status.enabled && !loginOk && <p className="error">Your Smartflo login id{picked && several ? ` for the ${picked.account_label}` : ""} is not set up yet. Ask the Admin to add it under Campaigns, Setup.</p>}
             {status.enabled && !status.in_window && <p className="error">Calling is only allowed between {status.window}.</p>}
             {s?.expired && <p className="muted">Your Smartflo session ran out (they last about an hour). Start again to keep calling.</p>}
             <p className="muted small">Pick a campaign, then start it. Your own customers in that campaign are sent to Smartflo, and it rings them one by one.</p>
@@ -153,7 +158,7 @@ export default function Dialer() {
                       <input type="radio" name="campaign" value={p.key} checked={campaign === p.key} disabled={!ready} onChange={() => setCampaign(p.key)} />
                       <span className="camp-main">
                         <strong>{p.label}</strong>
-                        <span className="muted small">{num(p.mine)} of your customers · {num(p.eligible)} in all</span>
+                        <span className="muted small">{num(p.mine)} of your customers · {num(p.eligible)} in all{several && p.account_label ? ` · dials from ${p.account_label}` : ""}</span>
                       </span>
                       {ready ? <span className="chip ok">Ready</span> : <span className="chip today">{why}</span>}
                     </label>
@@ -171,7 +176,7 @@ export default function Dialer() {
               <input type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </label>
             <p className="muted small">Used once to sign you in to Smartflo. The CRM never stores it. Log an outcome after every call to get the next one.</p>
-            <button disabled={busy || !campaign || !status.enabled || !status.agent_ready || !status.in_window}>{busy ? "Starting…" : campaign ? `Start ${pools.find((p) => p.key === campaign)?.label || "campaign"}` : "Pick a campaign first"}</button>
+            <button disabled={busy || !campaign || !status.enabled || !loginOk || !status.in_window}>{busy ? "Starting…" : campaign ? `Start ${pools.find((p) => p.key === campaign)?.label || "campaign"}` : "Pick a campaign first"}</button>
             {error && <p className="error" role="alert">{error}</p>}
           </form>
         </>

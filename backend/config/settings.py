@@ -163,6 +163,13 @@ SMARTFLO_DISPOSITION_PATH = env("SMARTFLO_DISPOSITION_PATH", "/v1/dialer/disposi
 SMARTFLO_CLOUDPHONE_BASE = env("SMARTFLO_CLOUDPHONE_BASE", "https://cloudphone.tatateleservices.com/api")
 # The id (not the number) of the outgoing number in Smartflo's "my numbers" list. Normally found automatically from SMARTFLO_CALLER_ID.
 SMARTFLO_CALLER_DID_ID = env("SMARTFLO_CALLER_DID_ID", "")
+# A SECOND Smartflo account (the 8065 number): its own token, agents, lists, campaigns and outcome list. It only appears in the CRM once its token is
+# set (deploy/server/set-smartflo.sh alt-on). Labels are optional; without them the screens show "<number> account".
+SMARTFLO_ALT_API_TOKEN = env("SMARTFLO_ALT_API_TOKEN", "")
+SMARTFLO_ALT_CALLER_ID = env("SMARTFLO_ALT_CALLER_ID", "")
+SMARTFLO_ALT_CALLER_DID_ID = env("SMARTFLO_ALT_CALLER_DID_ID", "")
+SMARTFLO_ALT_LABEL = env("SMARTFLO_ALT_LABEL", "")
+SMARTFLO_MAIN_LABEL = env("SMARTFLO_MAIN_LABEL", "")
 
 # ---- MSG91
 MSG91_AUTHKEY = env("MSG91_AUTHKEY", "")

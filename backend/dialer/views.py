@@ -3,11 +3,13 @@ import hashlib
 import re
 from collections import defaultdict
 from datetime import datetime, time, timedelta
+from types import SimpleNamespace
 from time import sleep
 
 from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import Count, ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -25,7 +27,8 @@ from loans.serializers import LoanSerializer
 from loans.views import DispositionView, scoped
 from loans.workflow import CALL_END_HOUR, CALL_START_HOUR, CONNECTED, DISPOSITION_LABELS, DISPOSITIONS
 
-from .models import PAUSE_LABELS, PAUSE_REASONS, AgentRoute, Campaign, CampaignPush, DialAttempt, DialerPause, DialerProfile, DialerSession, DispositionMap, PushedLead
+from . import accounts
+from .models import PAUSE_LABELS, PAUSE_REASONS, AccountLogin, AgentRoute, Campaign, CampaignSlot, CampaignPush, DialAttempt, DialerPause, DialerProfile, DialerSession, DispositionMap, PushedLead
 from .lists import purge_stale
 from .pools import RULE_DEFAULTS, campaign_loans, clean_rules, lead_pairs, lead_rows, rules_summary
 from . import setup as smartflo_setup
@@ -36,12 +39,12 @@ ACCESS_HOURS = 3
 CHUNK = 500
 
 
-def get_client():  # a function so tests can swap it
-    return SmartfloClient()
+def get_client(account="main"):  # a function so tests can swap it
+    return SmartfloClient(account=account)
 
 
-def enabled():
-    return bool(settings.SMARTFLO_ENABLED and settings.SMARTFLO_API_TOKEN)
+def enabled(account="main"):
+    return bool(settings.SMARTFLO_ENABLED and accounts.token(account))
 
 
 def in_window(now=None):
@@ -76,7 +79,9 @@ def _digits_field(max_len=12):
 # ------------------------------------------------------------------ campaigns
 def _campaign_row(c, user):
     row = {"key": c.key, "label": c.label, "custom": c.custom, "eligible": len(lead_rows(campaign_loans(c))), "configured": c.configured or c.per_agent,
-           "per_agent": c.per_agent, "agent_campaigns": c.routes.count() if c.per_agent else 0, "active": c.active, "last_pushed_at": c.last_pushed_at, "last_pushed_count": c.last_pushed_count}
+           "per_agent": c.per_agent, "agent_campaigns": c.routes.filter(account=c.account).count() if c.per_agent else 0,
+           "account": c.account, "account_label": accounts.label(c.account), "caller_id": c.caller_id or accounts.caller_id(c.account),
+           "caller_id_own": c.caller_id, "active": c.active, "last_pushed_at": c.last_pushed_at, "last_pushed_count": c.last_pushed_count}
     if user.is_head:
         row.update({"smartflo_campaign_id": c.smartflo_campaign_id, "smartflo_list_id": c.smartflo_list_id,
                     "rules": {**RULE_DEFAULTS, **(c.rules or {})} if c.custom else None, "summary": rules_summary(c)})
@@ -90,7 +95,7 @@ class PoolListView(APIView):
     Agents also get how many of those are allocated to them (that is what gets pushed when they start)."""
 
     def get(self, request):
-        return Response({"enabled": enabled(), "in_window": in_window(),
+        return Response({"enabled": enabled(), "in_window": in_window(), "accounts": accounts.describe(),
                          "pools": [_campaign_row(c, request.user) for c in Campaign.objects.filter(team="collections")]})
 
 
@@ -98,7 +103,7 @@ def route_ids(camp, user):
     """(Smartflo campaign id, lead-list id) this agent works in. A per-agent campaign has one of each for every agent (made at their first
     start); any other campaign has one shared by everybody."""
     if camp.per_agent:
-        r = AgentRoute.objects.filter(campaign=camp, user=user).first()
+        r = AgentRoute.objects.filter(campaign=camp, user=user, account=camp.account).first()
         if r:
             return r.smartflo_campaign_id, r.smartflo_list_id
         # No campaign of their own yet: a session opened before the switch was ticked is still in the shared one, so stop, pause and the rest
@@ -269,13 +274,19 @@ class SetupView(APIView):
     permission_classes = [IsAdmin]
 
     def get(self, request):
-        profiles = {p.user_id: p for p in DialerProfile.objects.all()}
-        maps = {m.crm_code: m.smartflo_status_id for m in DispositionMap.objects.all()}
-        codes = {m.crm_code: m.smartflo_code for m in DispositionMap.objects.all()}
+        acct = accounts.clean(request.query_params.get("account"))
+        if acct == accounts.MAIN:
+            profiles = {p.user_id: SimpleNamespace(smartflo_email=p.smartflo_email, agent_number=p.agent_number) for p in DialerProfile.objects.all()}
+        else:
+            profiles = {p.user_id: SimpleNamespace(smartflo_email=p.login_id, agent_number=p.agent_number) for p in AccountLogin.objects.filter(account=acct)}
+        rows = DispositionMap.objects.filter(account=acct)
+        maps = {m.crm_code: m.smartflo_status_id for m in rows}
+        codes = {m.crm_code: m.smartflo_code for m in rows}
         agents = User.objects.filter(role__in=[Role.AGENT, Role.MKT_AGENT], is_active=True).order_by("name")
         return Response({
-            "status": {"enabled": bool(settings.SMARTFLO_ENABLED), "token_set": bool(settings.SMARTFLO_API_TOKEN),
-                       "caller_id_set": bool(settings.SMARTFLO_CALLER_ID), "outcome_list_id": smartflo_setup.outcome_list_id()},
+            "accounts": accounts.describe(), "account": acct,
+            "status": {"enabled": bool(settings.SMARTFLO_ENABLED), "token_set": accounts.configured(acct),
+                       "caller_id_set": bool(accounts.caller_id(acct)), "outcome_list_id": smartflo_setup.outcome_list_id(acct)},
             "dispositions": [{"code": k, "label": v[0], "smartflo_status_id": maps.get(k, ""), "smartflo_code": codes.get(k, "")} for k, v in DISPOSITIONS.items()],
             "agents": [{"id": a.pk, "name": a.name, "email": a.email,
                         "smartflo_email": profiles[a.pk].smartflo_email if a.pk in profiles else "",
@@ -289,10 +300,11 @@ class SmartfloUsersView(APIView):
     permission_classes = [IsAdmin]
 
     def get(self, request):
-        if not enabled():
-            return bad("Smartflo is switched off on this server, or no token is set.")
+        acct = accounts.clean(request.query_params.get("account"))
+        if not enabled(acct):
+            return bad("Smartflo is switched off on this server, or no token is set for that account.")
         try:
-            return Response({"users": smartflo_setup.users_for_screen(get_client())})
+            return Response({"users": smartflo_setup.users_for_screen(get_client(acct))})
         except SmartfloError as exc:
             return bad(str(exc), 502)
 
@@ -305,15 +317,16 @@ class SmartfloOutcomesView(APIView):
     throttle_scope = "admin"
 
     def post(self, request):
-        if not enabled():
-            return bad("Smartflo is switched off on this server, or no token is set.")
+        acct = accounts.clean(request.data.get("account"))
+        if not enabled(acct):
+            return bad("Smartflo is switched off on this server, or no token is set for that account.")
         try:
-            res = smartflo_setup.provision_outcomes(get_client())
+            res = smartflo_setup.provision_outcomes(get_client(acct), acct)
         except smartflo_setup.SetupError as exc:
             return bad(str(exc))
         except SmartfloError as exc:
             return bad(f"Smartflo refused the request. {exc}", 502)
-        audit(request, "smartflo_outcomes_created", user=request.user, detail=f"list {res['list_id']}, {res['mapped']} mapped")
+        audit(request, "smartflo_outcomes_created", user=request.user, detail=f"{acct}: list {res['list_id']}, {res['mapped']} mapped")
         return Response(res)
 
 
@@ -325,14 +338,14 @@ class SmartfloRulesView(APIView):
     throttle_scope = "admin"
 
     def post(self, request, key):
-        if not enabled():
+        if not enabled() and not any(enabled(a) for a in accounts.available()):
             return bad("Smartflo is switched off on this server, or no token is set.")
         camps = (Campaign.objects.filter(team="collections").filter(Q(routes__isnull=False) | ~Q(smartflo_campaign_id="")).distinct() if key == "all"
                  else [get_object_or_404(Campaign, key=key)])
         done, failed = [], []
         for camp in camps:
             try:
-                smartflo_setup.apply_dial_rules_everywhere(camp, get_client())
+                smartflo_setup.apply_dial_rules_everywhere(camp, get_client(camp.account))
                 done.append(camp.label)
             except smartflo_setup.SetupError as exc:
                 failed.append(f"{camp.label}: {exc}")
@@ -351,10 +364,10 @@ class SmartfloCampaignView(APIView):
 
     def post(self, request, key):
         camp = get_object_or_404(Campaign, key=key)
-        if not enabled():
-            return bad("Smartflo is switched off on this server, or no token is set.")
+        if not enabled(camp.account):
+            return bad("Smartflo is switched off on this server, or no token is set for this campaign's account.")
         try:
-            res = smartflo_setup.provision_campaign(camp, get_client())
+            res = smartflo_setup.provision_campaign(camp, get_client(camp.account))
         except smartflo_setup.SetupError as exc:
             return bad(str(exc))
         except SmartfloError as exc:
@@ -407,10 +420,96 @@ class CampaignUpdateView(APIView):
         return Response(status=204)
 
 
+class NumbersView(APIView):
+    """Head: the outgoing numbers on one Smartflo account (the 1600 account or the second one), for the number picker."""
+
+    permission_classes = [IsHead]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "admin"
+
+    def get(self, request):
+        acct = accounts.clean(request.query_params.get("account"))
+        if not enabled(acct):
+            return bad("Smartflo is switched off on this server, or no token is set for that account.")
+        try:
+            numbers = smartflo_setup.numbers_for_screen(get_client(acct))
+        except SmartfloError as exc:
+            return bad(f"Smartflo would not show its numbers. {exc}", 502)
+        return Response({"account": acct, "default": accounts.caller_id(acct), "numbers": numbers})
+
+
+class DiallingSerializer(serializers.Serializer):
+    account = serializers.ChoiceField(choices=list(accounts.KEYS), required=False)
+    caller_id = serializers.RegexField(r"^\d{0,20}$", required=False, allow_blank=True, error_messages={"invalid": "Digits only."})
+
+
+class CampaignDiallingView(APIView):
+    """Head: which Smartflo account (and which outgoing number on it) a Collections campaign dials from. Switching the account moves the
+    campaign to that account's own Smartflo campaign and lead list, so nobody can be signed in to it while it moves."""
+
+    permission_classes = [IsHead]
+
+    def put(self, request, key):
+        camp = get_object_or_404(Campaign, key=key, team="collections")
+        ser = DiallingSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d = ser.validated_data
+        new_acct = d.get("account", camp.account)
+        if new_acct != camp.account and not accounts.configured(new_acct):
+            return bad("That Smartflo account is not set up on the server yet (its token is missing).")
+        note = ""
+        if new_acct != camp.account:
+            busy = DialerSession.objects.filter(campaign=camp, ended_at__isnull=True, token_expires_at__gt=timezone.now()).select_related("user")
+            if busy.exists():
+                who = ", ".join(sorted({x.user.name or x.user.email for x in busy})[:5])
+                return bad(f"{busy.count()} agent(s) are signed in to this campaign ({who}). Ask them to press Stop first, then switch the account.")
+        number = d.get("caller_id", None)
+        if new_acct != camp.account and number is None:
+            number = ""      # the old account's number does not exist on the new one: use the new account's default
+        if number:
+            if not enabled(new_acct):
+                return bad("Smartflo is switched off on this server, so the number cannot be checked.")
+            try:
+                smartflo_setup.caller_did_id(get_client(new_acct), number, new_acct)
+            except smartflo_setup.SetupError as exc:
+                return bad(str(exc))
+            except SmartfloError as exc:
+                return bad(f"Smartflo would not show its numbers. {exc}", 502)
+        old_acct, old_number = camp.account, camp.caller_id
+        with transaction.atomic():
+            if new_acct != old_acct:
+                CampaignSlot.objects.update_or_create(campaign=camp, account=old_acct, defaults={
+                    "smartflo_campaign_id": camp.smartflo_campaign_id, "smartflo_list_id": camp.smartflo_list_id})
+                slot = CampaignSlot.objects.filter(campaign=camp, account=new_acct).first()
+                camp.smartflo_campaign_id = slot.smartflo_campaign_id if slot else ""
+                camp.smartflo_list_id = slot.smartflo_list_id if slot else ""
+                camp.account = new_acct
+                # Today's customers went to the other account's list: send them again to this one.
+                PushedLead.objects.filter(campaign=camp, pushed_on=timezone.localdate()).delete()
+                if camp.active and not camp.startable:
+                    camp.active = False
+                    note = ("The campaign is switched off because it has no campaign in this Smartflo account yet. Press “Create it in Smartflo” "
+                            "(or enter its ids), then switch it on.")
+            if number is not None:
+                camp.caller_id = number
+            camp.updated_by = request.user
+            camp.save()
+        # Tell Smartflo the number, when this account already has a campaign for it.
+        if (number is not None or new_acct != old_acct) and enabled(camp.account) and (camp.smartflo_campaign_id or camp.routes.filter(account=camp.account).exists()):
+            try:
+                smartflo_setup.apply_caller_id(camp, get_client(camp.account))
+            except (smartflo_setup.SetupError, SmartfloError) as exc:
+                note = (note + " " if note else "") + f"The CRM saved the choice, but Smartflo did not take the number: {str(exc)[:200]}"
+        audit(request, "campaign_dialling_changed", user=request.user, object_type="campaign", object_id=camp.pk,
+              detail=f"{key}: account {old_acct}->{camp.account}, number {old_number or 'default'}->{camp.caller_id or 'default'}")
+        return Response({**_campaign_row(camp, request.user), "note": note})
+
+
 class DispositionMapView(APIView):
     permission_classes = [IsAdmin]
 
     def put(self, request):
+        acct = accounts.clean(request.data.get("account"))
         data = request.data.get("map")
         if not isinstance(data, dict):
             return bad("Send the outcome-to-Smartflo map.")
@@ -424,8 +523,8 @@ class DispositionMapView(APIView):
             defaults = {"smartflo_status_id": str(sid or "")}
             if code in codes:
                 defaults["smartflo_code"] = str(codes[code] or "")
-            DispositionMap.objects.update_or_create(crm_code=code, defaults=defaults)
-        audit(request, "dialer_setup_changed", user=request.user, detail="disposition map")
+            DispositionMap.objects.update_or_create(crm_code=code, account=acct, defaults=defaults)
+        audit(request, "dialer_setup_changed", user=request.user, detail=f"disposition map ({acct})")
         return Response({"ok": True})
 
 
@@ -444,8 +543,14 @@ class AgentProfileView(APIView):
         user = get_object_or_404(User, pk=user_id, is_active=True)
         ser = ProfileSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
-        DialerProfile.objects.update_or_create(user=user, defaults=ser.validated_data)
-        audit(request, "dialer_setup_changed", user=request.user, object_type="user", object_id=user.pk, detail="agent mapping")
+        acct = accounts.clean(request.data.get("account"))
+        if acct == accounts.MAIN:
+            DialerProfile.objects.update_or_create(user=user, defaults=ser.validated_data)
+        else:
+            d = ser.validated_data
+            fields = {k: v for k, v in (("login_id", d.get("smartflo_email")), ("agent_number", d.get("agent_number"))) if v is not None}
+            AccountLogin.objects.update_or_create(user=user, account=acct, defaults=fields)
+        audit(request, "dialer_setup_changed", user=request.user, object_type="user", object_id=user.pk, detail=f"agent mapping ({acct})")
         return Response({"ok": True})
 
 
@@ -455,18 +560,19 @@ class CheckView(APIView):
     permission_classes = [IsAdmin]
 
     def post(self, request):
-        if not enabled():
-            return Response({"ok": False, "detail": "Switched off, or no token is set on the server."})
+        acct = accounts.clean(request.data.get("account"))
+        if not enabled(acct):
+            return Response({"ok": False, "detail": "Switched off, or no token is set on the server for that account."})
         try:
-            data = get_client().probe()
+            data = get_client(acct).probe()
         except SmartfloError as exc:
             return Response({"ok": False, "detail": str(exc)})
         return Response({"ok": True, "fields": sorted(str(k) for k in data.keys())[:20] if isinstance(data, dict) else []})
 
 
 # ------------------------------------------------------------------ the agent's dialler session
-def _profile(user):
-    return DialerProfile.objects.filter(user=user).first()
+def _profile(user, account="main"):
+    return accounts.profile_for(user, account)
 
 
 def current_session(user):
@@ -499,8 +605,9 @@ class StatusView(APIView):
 
     def get(self, request):
         p = _profile(request.user)
+        ready = {a: bool((q := _profile(request.user, a)) and q.smartflo_email) for a in accounts.available()}
         return Response({"enabled": enabled(), "in_window": in_window(), "window": f"{CALL_START_HOUR:02d}:00-{CALL_END_HOUR:02d}:00",
-                         "agent_ready": bool(p and p.smartflo_email), "can_click_to_call": bool(p and p.agent_number),
+                         "agent_ready": bool(p and p.smartflo_email), "agent_ready_by_account": ready, "can_click_to_call": bool(p and p.agent_number),
                          "pause_reasons": [{"key": k, "label": v} for k, v in PAUSE_REASONS]})
 
 
@@ -517,29 +624,31 @@ class SessionStartView(APIView):
         ser = StartSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
-        if not enabled():
-            return bad("The dialler is switched off on this server.")
         if not in_window():
             return bad(f"Calling is only allowed between {CALL_START_HOUR:02d}:00 and {CALL_END_HOUR:02d}:00.")
-        p = _profile(request.user)
-        if not (p and p.smartflo_email):
-            return bad("Your Smartflo login id is not set up yet. Ask the Admin to add it under Campaigns, Setup.")
         camp = Campaign.objects.filter(key=d["campaign"], team="collections").first()
         if camp is None:
             return bad("Unknown campaign.")
+        acct = camp.account      # the Smartflo account this campaign dials from: its own token, the agent's login id there, its own lists
+        if not enabled(acct):
+            return bad("The dialler is switched off on this server.")
+        p = _profile(request.user, acct)
+        if not (p and p.smartflo_email):
+            return bad(accounts.not_ready_text(acct))
         if not camp.startable:
             return bad("This campaign is not switched on yet.")
-        client = get_client()
+        client = get_client(acct)
         old, _expired = current_session(request.user)
         if old:
+            old_client = get_client(old.campaign.account)      # the old session may be in the other Smartflo account
             try:
-                client.logout(unseal(old.token_enc), route_ids(old.campaign, request.user)[0])
+                old_client.logout(unseal(old.token_enc), route_ids(old.campaign, request.user)[0])
             except SmartfloError:
                 pass
             old.ended_at = timezone.now()
             old.save(update_fields=["ended_at"])
             if old.campaign_id != camp.pk:
-                withdraw_leads(old.campaign, request.user, client)   # the agent leaves that campaign: its shared list must not hold their customers
+                withdraw_leads(old.campaign, request.user, old_client)   # the agent leaves that campaign: its shared list must not hold their customers
         try:
             token = client.agent_login(p.smartflo_email, d["smartflo_password"])
         except SmartfloError as exc:
@@ -611,9 +720,9 @@ class SessionPushView(APIView):
         s, _ = current_session(request.user)
         if not s:
             return bad("Start the campaign first.")
-        if not enabled():
+        if not enabled(s.campaign.account):
             return bad("The dialler is switched off on this server.")
-        sent, total, error = push_for_agent(s.campaign, request.user, get_client())
+        sent, total, error = push_for_agent(s.campaign, request.user, get_client(s.campaign.account))
         if sent or error:
             audit(request, "campaign_pushed", user=request.user, object_type="campaign", object_id=s.campaign_id,
                   detail=f"{s.campaign.key}: {sent} of {total}" + (" (stopped on an error)" if error else ""))
@@ -693,9 +802,9 @@ class SessionRedialView(APIView):
         s, _ = current_session(request.user)
         if not s:
             return bad("Start the campaign first.")
-        if not enabled():
+        if not enabled(s.campaign.account):
             return bad("The dialler is switched off on this server.")
-        resent, sent, total, error, warning, left = redial_unreached(s.campaign, request.user, get_client())
+        resent, sent, total, error, warning, left = redial_unreached(s.campaign, request.user, get_client(s.campaign.account))
         audit(request, "campaign_redialled", user=request.user, object_type="campaign", object_id=s.campaign_id,
               detail=f"{s.campaign.key}: {resent} not reached put back, {sent} sent, {left} left" + (" (stopped on an error)" if error else ""))
         return Response({"resent": resent, "sent": sent, "total": total, "error": error, "warning": warning, "left": left})
@@ -713,9 +822,9 @@ class SessionResendView(APIView):
         s, _ = current_session(request.user)
         if not s:
             return bad("Start the campaign first.")
-        if not enabled():
+        if not enabled(s.campaign.account):
             return bad("The dialler is switched off on this server.")
-        client, today = get_client(), timezone.localdate()
+        client, today = get_client(s.campaign.account), timezone.localdate()
         mine = PushedLead.objects.filter(campaign=s.campaign, pushed_on=today, user=request.user)
         rows = [row for _pk, row in lead_pairs(Loan.objects.filter(pk__in=mine.values("loan_id")))]
         warning = _clear_leads(client, route_ids(s.campaign, request.user)[1], rows) if rows else ""
@@ -748,10 +857,10 @@ class SessionLeadsView(APIView):
         s, _ = current_session(request.user)
         if not s:
             return bad("Start the campaign first.")
-        if not enabled():
+        if not enabled(s.campaign.account):
             return bad("The dialler is switched off on this server.")
         queue = _queue(s, request.user)
-        client, reply = get_client(), []
+        client, reply = get_client(s.campaign.account), []
         try:
             for l in queue[:LEAD_LOOKUPS]:
                 if l.borrower_mobile:
@@ -781,7 +890,7 @@ class SessionStopView(APIView):
         s, _ = current_session(request.user)
         if s:
             try:
-                get_client().logout(unseal(s.token_enc), route_ids(s.campaign, s.user)[0])
+                get_client(s.campaign.account).logout(unseal(s.token_enc), route_ids(s.campaign, s.user)[0])
             except SmartfloError:
                 pass  # we still close our side; Smartflo logs the agent out when the token lapses
             now = timezone.now()
@@ -789,7 +898,7 @@ class SessionStopView(APIView):
             s.ended_at, s.paused_at, s.pause_reason = now, None, ""
             s.save(update_fields=["ended_at", "paused_at", "pause_reason"])
             audit(request, "dialer_stopped", user=request.user, object_type="campaign", object_id=s.campaign_id)
-            withdraw_leads(s.campaign, request.user, get_client())
+            withdraw_leads(s.campaign, request.user, get_client(s.campaign.account))
         return Response({"active": False})
 
 
@@ -814,11 +923,11 @@ class SessionPauseView(APIView):
             return bad("Start the campaign first.")
         if s.paused_at:
             return bad("The campaign is already paused. Press Resume to carry on.")
-        if not enabled():
+        if not enabled(s.campaign.account):
             return bad("The dialler is switched off on this server.")
         busy = bool(s.on_call or (s.last_unique_id and not s.released))
         try:
-            get_client().session_call(unseal(s.token_enc), route_ids(s.campaign, s.user)[0], start=False)
+            get_client(s.campaign.account).session_call(unseal(s.token_enc), route_ids(s.campaign, s.user)[0], start=False)
         except SmartfloError as exc:
             return bad(f"Smartflo would not pause the campaign. {exc}", 502)
         s.paused_at, s.pause_reason = timezone.now(), reason
@@ -840,10 +949,10 @@ class SessionResumeView(APIView):
             return bad("Your Smartflo session ran out while you were paused. Start the campaign again with your password." if expired else "Start the campaign first.")
         if not s.paused_at:
             return Response({"paused": None})
-        if not enabled():
+        if not enabled(s.campaign.account):
             return bad("The dialler is switched off on this server.")
         try:
-            get_client().session_call(unseal(s.token_enc), route_ids(s.campaign, s.user)[0], start=True)
+            get_client(s.campaign.account).session_call(unseal(s.token_enc), route_ids(s.campaign, s.user)[0], start=True)
         except SmartfloError as exc:
             if "on a call" not in str(exc).lower():       # "Agent is on a call." = the session call is already running: nothing to restart
                 return bad(f"Smartflo would not resume the campaign. {exc}", 502)
@@ -882,7 +991,7 @@ def _live_for_agent(s, user, profile, queue):
     """The agent's live calls. Smartflo's own filter by agent number first; if it shows nothing, every live call on the account, kept
     only where the customer is one of this agent's queue (a dialled call may not carry the agent's number until it is bridged).
     Returns (calls, unparsed, via, warning)."""
-    client, warning = get_client(), ""
+    client, warning = get_client(s.campaign.account), ""
     try:
         calls, unparsed = parse_live_calls(client.live_calls(unseal(s.token_enc), profile.agent_number if profile and profile.agent_number else None))
         if calls:
@@ -894,7 +1003,7 @@ def _live_for_agent(s, user, profile, queue):
     if not mine and not ext:
         return [], unparsed, "none", warning
     try:
-        calls, more = parse_live_calls(client.live_calls(settings.SMARTFLO_API_TOKEN, None))
+        calls, more = parse_live_calls(client.live_calls(accounts.token_of(client), None))
     except SmartfloError as exc:
         return [], unparsed, "none", warning or str(exc)
     # Smartflo hands the next customer of the campaign's shared list to whichever agent is free, so the call may be to a colleague's customer.
@@ -1015,9 +1124,10 @@ def _retry_release(s, user):
                 .order_by("-created_at").values_list("disposition", flat=True).first())
         if not code:
             continue
-        if not _status_id(code) and cache.add("dialer-outcome-ids-lookup", 1, 300):
-            _ensure_outcome_ids()                    # try to find the ids by itself, but not more often than every 5 minutes
-        if _status_id(code) and cache.add(f"dialer-release-{s.pk}-{att.pk}", 1, RELEASE_RETRY_SECONDS):
+        acct = s.campaign.account
+        if not _status_id(code, acct) and cache.add(f"dialer-outcome-ids-lookup-{acct}", 1, 300):
+            _ensure_outcome_ids(acct)                # try to find the ids by itself, but not more often than every 5 minutes
+        if _status_id(code, acct) and cache.add(f"dialer-release-{s.pk}-{att.pk}", 1, RELEASE_RETRY_SECONDS):
             _release(s, code, att)
 
 
@@ -1032,9 +1142,9 @@ class SessionView(APIView):
         s, expired = current_session(request.user)
         if not s:
             return Response({"active": False, "expired": expired})
-        p = _profile(request.user)
-        if enabled():
-            keep_fresh(s, get_client())
+        p = _profile(request.user, s.campaign.account)
+        if enabled(s.campaign.account):
+            keep_fresh(s, get_client(s.campaign.account))
         out = {"active": True, "campaign": {"key": s.campaign.key, "label": s.campaign.label}, "expires_at": s.token_expires_at,
                "paused": ({"since": s.paused_at, "reason": s.pause_reason, "label": PAUSE_LABELS.get(s.pause_reason, "")} if s.paused_at else None),
                "call": None, "candidates": [], "current": None, "awaiting_outcome": False, "warning": "", "unparsed_fields": [],
@@ -1094,11 +1204,11 @@ class SessionDismissView(APIView):
         return Response({"ok": True})
 
 
-def _status_id(code):
+def _status_id(code, account="main"):
     """Smartflo's id for this outcome. If this outcome has none yet, borrow the id of a similar one (same group, then any 'Connected'
     outcome for a connected one, then any) so the agent is still released and the next customer is dialled. The CRM keeps the real outcome."""
     # Smartflo takes only the NUMERIC id for an outcome ("disposition_status must be a number"), never the short code.
-    maps = {m.crm_code: str(m.smartflo_status_id).strip() for m in DispositionMap.objects.all() if str(m.smartflo_status_id).strip().isdigit()}
+    maps = {m.crm_code: str(m.smartflo_status_id).strip() for m in DispositionMap.objects.filter(account=account) if str(m.smartflo_status_id).strip().isdigit()}
     if maps.get(code):
         return maps[code]
     label, group, _st = DISPOSITIONS.get(code, ("", "", None))
@@ -1111,11 +1221,11 @@ def _status_id(code):
     return None
 
 
-def _ensure_outcome_ids():
+def _ensure_outcome_ids(account="main"):
     """No outcome has a Smartflo id yet (nobody ran Campaigns, Setup, Call outcomes). Make or find the 'CRM call outcomes' list in Smartflo and
     save every id, so the agent is not stuck. Safe to repeat: it finds what already exists. Returns a short note about what went wrong, if anything."""
     try:
-        res = smartflo_setup.provision_outcomes(get_client())
+        res = smartflo_setup.provision_outcomes(get_client(account), account)
         return " ".join(x for x in res.get("steps", []) if "Could not read" in x or "does not show" in x)[:400]
     except Exception as exc:       # never let set-up trouble hide the real message
         return str(exc)[:200]
@@ -1130,17 +1240,18 @@ def _pending_attempt(s, loan_id):
 
 def _release(s, code, att=None):
     """Tell Smartflo the outcome of one call (`att`, else the session's last call). Returns (ok, warning)."""
-    sid = _status_id(code)
+    acct = s.campaign.account
+    sid = _status_id(code, acct)
     note = ""
     if not sid:
-        note = _ensure_outcome_ids()
-        sid = _status_id(code)
+        note = _ensure_outcome_ids(acct)
+        sid = _status_id(code, acct)
     if not sid:
         return False, (f"Saved in the CRM, but Smartflo has no number for “{DISPOSITION_LABELS.get(code, code)}” yet, so the dialler was not told. "
                        f"An Admin must enter the outcome numbers under Campaigns, Setup, Call outcomes. {note}").strip()
     call_id = att.call_id if att else s.last_unique_id
     try:
-        get_client().disposition(unseal(s.token_enc), call_id, sid)
+        get_client(s.campaign.account).disposition(unseal(s.token_enc), call_id, sid)
     except SmartfloError as exc:
         return False, f"Saved in the CRM, but Smartflo did not take the outcome. {exc}"
     if att is None:
@@ -1168,7 +1279,7 @@ class SessionOutcomeView(APIView):
         released, warning = True, ""
         if s:
             att = _pending_attempt(s, pk)
-            if att and att.state != "ended" and _status_id(request.data.get("code")):
+            if att and att.state != "ended" and _status_id(request.data.get("code"), s.campaign.account):
                 # Still on the call: Smartflo takes an outcome only for a finished call. The screen's next check sends it the moment the call ends.
                 released, warning = False, "Outcome saved. Smartflo will be told as soon as the call ends."
             elif att:
@@ -1270,7 +1381,9 @@ class CallView(APIView):
             return bad("The dialler is switched off on this server.")
         if not in_window():
             return bad(f"Calling is only allowed between {CALL_START_HOUR:02d}:00 and {CALL_END_HOUR:02d}:00.")
-        p = _profile(request.user)
+        s, _ = current_session(request.user)
+        acct = s.campaign.account if s else accounts.MAIN     # inside a session the call goes through the account the agent is signed in to
+        p = _profile(request.user, acct)
         if not (p and p.agent_number):
             return bad("Your Smartflo agent number is not set up yet. Ask the Admin to add it under Campaigns, Setup.")
         loan = get_object_or_404(scoped(request.user, grants=True), pk=d["loan_id"])
@@ -1279,10 +1392,9 @@ class CallView(APIView):
         number = normalise_mobile(loan.number_for(d["which"]))
         if not number:
             return bad("There is no valid mobile number for that contact.")
-        s, _ = current_session(request.user)
-        token = unseal(s.token_enc) if s else settings.SMARTFLO_API_TOKEN
+        token = unseal(s.token_enc) if s else accounts.token(acct)
         try:
-            get_client().click_to_call(token, p.agent_number, number[2:], in_session=bool(s))
+            get_client(acct).click_to_call(token, p.agent_number, number[2:], in_session=bool(s))
         except SmartfloError as exc:
             hint = " Stop the campaign on your Dialer screen to place an ordinary call." if s else ""
             return bad(str(exc) + hint, 502)
@@ -1296,13 +1408,14 @@ def _live_call_for(request, loan):
     """The agent's live call that is to one of this account's numbers, or None. Raises ValueError(message) when we cannot look."""
     if not enabled():
         raise ValueError("The dialler is switched off on this server.")
-    p = _profile(request.user)
+    s, _ = current_session(request.user)
+    acct = s.campaign.account if s else accounts.MAIN
+    p = _profile(request.user, acct)
     if not (p and p.agent_number):
         raise ValueError("Your Smartflo agent number is not set up yet.")
-    s, _ = current_session(request.user)
-    token = unseal(s.token_enc) if s else settings.SMARTFLO_API_TOKEN
+    token = unseal(s.token_enc) if s else accounts.token(acct)
     mine = {last10(loan.number_for(k)) for k in ("borrower", "alt", "ref1", "ref2")} - {""}
-    calls, _ = parse_live_calls(get_client().live_calls(token, p.agent_number))
+    calls, _ = parse_live_calls(get_client(acct).live_calls(token, p.agent_number))
     call = next((c for c in calls if c["number"] in mine), None)
     if call is None and s:      # a dialled call may not carry the agent's number yet: look at the account's live calls for this agent's customers
         calls = _live_for_agent(s, request.user, p, _queue(s, request.user))[0]
@@ -1349,7 +1462,8 @@ class CallHangupView(APIView):
             token, call = _live_call_for(request, loan)
             if call is None:
                 return bad("There is no live call on this account.")
-            get_client().hangup(token, call["id"])
+            sess, _ = current_session(request.user)
+            get_client(sess.campaign.account if sess else accounts.MAIN).hangup(token, call["id"])
         except ValueError as exc:
             return bad(str(exc))
         except SmartfloError as exc:
