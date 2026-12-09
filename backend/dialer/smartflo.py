@@ -26,6 +26,11 @@ class SmartfloDisabled(SmartfloError):
     pass
 
 
+def _empty_list(exc):
+    """Smartflo answers a list call on an account that has none yet with a refusal such as 422 "No dialer Campaign Found". That is an empty list."""
+    return getattr(exc, "status", None) in (400, 404, 422) and bool(re.search(r"\bno\b[^.]{0,40}\bfound\b", str(exc), re.I))
+
+
 def _flatten(v, depth=0):
     """Short text from a validation-error body: {"errors": {"agent": ["The agent field is required."]}} -> agent: The agent field is required."""
     if depth > 3:
@@ -158,8 +163,15 @@ class SmartfloClient:
             try:
                 data = self._call("GET", path, self.token, bearer=True, params=params)
             except SmartfloError as exc:
+                if last is None and _empty_list(exc):              # an account with none yet: an empty list, not a failure
+                    return {"data": []}
                 if last is None and exc.status in (400, 422):      # this list does not take paging inputs: ask plainly
-                    data = self._call("GET", path, self.token, bearer=True)
+                    try:
+                        data = self._call("GET", path, self.token, bearer=True)
+                    except SmartfloError as exc2:
+                        if _empty_list(exc2):
+                            return {"data": []}
+                        raise
                 else:
                     raise
             replies.append(data)

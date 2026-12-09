@@ -290,6 +290,38 @@ class ClientSetupTests(Base):
         self.assertEqual(calls, [{"limit": 100}, None])
 
     @ON
+    def test_an_account_with_no_campaigns_yet_is_an_empty_list(self):
+        """Smartflo answers 422 'No dialer Campaign Found' for an account that has no campaigns: that is an empty list, not a failure."""
+        class Http:
+            def request(self, method, url, headers=None, json=None, params=None, timeout=None):
+                class R:
+                    status_code = 422
+                    text = '{"success": false, "message": "No dialer Campaign Found"}'
+
+                    def json(self_inner):
+                        return {"success": False, "message": "No dialer Campaign Found"}
+                return R()
+        out = SmartfloClient(Http()).list_campaigns()
+        self.assertIsNone(find_id(out, name="X"))
+        self.assertEqual(out, {"data": []})
+
+    @ON
+    def test_other_422s_on_a_list_are_still_errors(self):
+        from dialer.smartflo import SmartfloError
+
+        class Http:
+            def request(self, method, url, headers=None, json=None, params=None, timeout=None):
+                class R:
+                    status_code = 422
+                    text = '{"message": "The selected field is invalid"}'
+
+                    def json(self_inner):
+                        return {"message": "The selected field is invalid"}
+                return R()
+        with self.assertRaises(SmartfloError):
+            SmartfloClient(Http()).list_campaigns()
+
+    @ON
     def test_an_unreadable_422_shows_the_start_of_the_reply(self):
         class Http:
             def request(self, method, url, headers=None, json=None, params=None, timeout=None):
