@@ -12,7 +12,7 @@ from rest_framework.views import APIView
 
 from accounts.models import audit
 from accounts.permissions import IsMarketing
-from dialer import views as dv
+from dialer import accounts, views as dv
 from dialer.models import PAUSE_LABELS, PAUSE_REASONS, DialAttempt, DialerPause, DialerSession
 from dialer.smartflo import SmartfloError, call_phase
 from loans.workflow import CALL_END_HOUR, CALL_START_HOUR
@@ -201,7 +201,8 @@ def _track(s, calls, now, reliable):
     for c in calls:
         live_ids.add(c["id"])
         phase = call_phase(c["state"])
-        att, created = DialAttempt.objects.get_or_create(session=s, call_id=c["id"], defaults={"started_at": now, "state": phase})
+        att, created = DialAttempt.objects.get_or_create(session=s, call_id=c["id"], defaults={"started_at": now, "state": phase,
+                                                                                         "caller_id": accounts.campaign_caller_id(s.campaign), "account": s.campaign.account})
         if created or not hasattr(att, "lead_link"):
             lead = services.match_lead(c["number"], key) if key else None
             if lead:

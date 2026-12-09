@@ -1048,7 +1048,8 @@ def _track_attempts(s, calls, queue, now, reliable=True):
         if loan is None:
             matches = _match(c["number"])
             loan = max(matches, key=lambda l: l.overdue_amount) if matches else None
-        att, _ = DialAttempt.objects.get_or_create(session=s, call_id=c["id"], defaults={"loan": loan, "started_at": now, "state": phase})
+        att, _ = DialAttempt.objects.get_or_create(session=s, call_id=c["id"], defaults={"loan": loan, "started_at": now, "state": phase,
+                                                                                    "caller_id": accounts.campaign_caller_id(s.campaign), "account": s.campaign.account})
         if att.state == "ended":
             att.state, att.ended_at = phase, None
         if phase == "connected":

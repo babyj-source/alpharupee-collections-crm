@@ -113,7 +113,7 @@ const TEAMS = [["collections", "Collections"], ["marketing", "Marketing"], ["", 
 const mins = (sec) => (sec ? `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s` : "—");
 const when = (t) => (t ? new Date(t).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
 
-// Connectivity of each caller ID (the number the customer sees), from Smartflo's call records: calls placed and calls the customer picked up.
+// Connectivity of each caller ID (the number the customer sees), worked out from the CRM's own records: the numbers configured in the CRM and the customers the CRM saw connect on each.
 function CallerIds({ days }) {
   const [team, setTeam] = useState("collections");
   const [c, setC] = useState(null);
@@ -135,26 +135,29 @@ function CallerIds({ days }) {
       {c && (
         <>
           <table>
-            <thead><tr><th>Caller ID</th><th>Smartflo account</th><th className="r">Dialled</th><th className="r">Customer picked up</th><th className="r">Connect rate</th><th className="r">Taken by an agent</th><th className="r">Agent rate</th><th className="r">Avg talk</th></tr></thead>
+            <thead><tr><th>Caller ID</th><th>Smartflo account</th><th>Used by</th><th className="r">Calls</th><th className="r">Customers connected</th><th className="r">Connect rate</th><th className="r">Avg talk</th></tr></thead>
             <tbody>
               {c.caller_ids.map((x) => (
-                <tr key={`${x.account}-${x.caller_id}`}>
-                  <td><strong>{x.caller_id}</strong></td><td>{x.account_label}</td><td className="r">{num(x.dialled)}</td><td className="r">{num(x.picked)}</td>
-                  <td className="r"><strong>{pct(x.connect_rate)}</strong></td><td className="r">{num(x.agent_answered)}</td><td className="r">{pct(x.agent_rate)}</td><td className="r">{mins(x.avg_talk_seconds)}</td>
+                <tr key={x.caller_id}>
+                  <td><strong>{x.caller_id}</strong></td>
+                  <td>{x.account_label}</td>
+                  <td className="small">{x.configured ? (x.used_by.length ? x.used_by.join(", ") : <span className="muted">no campaign switched on</span>) : <span className="muted">no longer set on any campaign</span>}</td>
+                  <td className="r">{num(x.dialled)}</td><td className="r">{num(x.connected)}</td>
+                  <td className="r"><strong>{pct(x.connect_rate)}</strong></td><td className="r">{mins(x.avg_talk_seconds)}</td>
                 </tr>
               ))}
-              {c.caller_ids.length === 0 && <tr><td colSpan="8" className="muted">No calls read from Smartflo for this period yet.</td></tr>}
+              {c.caller_ids.length === 0 && <tr><td colSpan="7" className="muted">No caller ID is set up in the CRM yet.</td></tr>}
             </tbody>
           </table>
           {c.by_campaign.length > 0 && (
             <details style={{ padding: "6px 10px" }}>
               <summary>By campaign</summary>
               <table>
-                <thead><tr><th>Caller ID</th><th>Campaign</th><th className="r">Dialled</th><th className="r">Customer picked up</th><th className="r">Connect rate</th><th className="r">Taken by an agent</th></tr></thead>
+                <thead><tr><th>Caller ID</th><th>Campaign</th><th className="r">Calls</th><th className="r">Customers connected</th><th className="r">Connect rate</th></tr></thead>
                 <tbody>
                   {c.by_campaign.map((x) => (
                     <tr key={`${x.caller_id}-${x.campaign}`}>
-                      <td>{x.caller_id}</td><td>{x.campaign}</td><td className="r">{num(x.dialled)}</td><td className="r">{num(x.picked)}</td><td className="r">{pct(x.connect_rate)}</td><td className="r">{num(x.agent_answered)}</td>
+                      <td>{x.caller_id}</td><td>{x.campaign}</td><td className="r">{num(x.dialled)}</td><td className="r">{num(x.connected)}</td><td className="r">{pct(x.connect_rate)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -178,12 +181,13 @@ function CallerIds({ days }) {
                   ))}
                 </tbody>
               </table>
-              <p className="muted small">Each cell: customers who picked up ÷ calls dialled, then the number of calls.</p>
+              <p className="muted small">Each cell: customers connected ÷ calls, then the number of calls.</p>
             </details>
           )}
           <p className="muted small" style={{ padding: "0 10px" }}>
-            Dialled = every call the dialler placed from that number. Customer picked up = the customer answered, whether or not an agent was free to take the call. Connect rate = picked up ÷ dialled:
-            a number whose rate falls far below the others is not being answered (for example flagged as spam). Read from Smartflo every 5 minutes{c.as_of ? `, newest call ${when(c.as_of)}` : ""}.
+            The numbers are the ones set in the CRM: each Smartflo account's number, and any number the Head chose on a campaign. Calls = calls the CRM saw on a campaign dialling from that number.
+            Customers connected = calls the CRM saw answered by the customer. Connect rate = connected ÷ calls. A number whose rate falls far below the others is not being answered (for example flagged as spam).
+            The CRM sees a call while an agent's Dialer screen is open, so a call that rang and stopped between two checks (a few seconds) may be missing{c.as_of ? `; newest call ${when(c.as_of)}` : ""}. Nothing is read from Smartflo for this.
           </p>
         </>
       )}
