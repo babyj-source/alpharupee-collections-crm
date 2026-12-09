@@ -178,25 +178,6 @@ class SmartfloSetting(models.Model):
     value = models.CharField(max_length=120, blank=True)
 
 
-class CallStat(models.Model):
-    """One outbound call the dialler placed, read from Smartflo's call records by `manage.py pull_calls`, kept without the customer's number. The MIS
-    adds these up per caller ID (the number the customer saw) to show which numbers customers pick up."""
-
-    call_id = models.CharField(max_length=64, unique=True)
-    account = models.CharField(max_length=10, default="main", help_text="the Smartflo account the call was placed from")
-    caller_id = models.CharField(max_length=20, db_index=True, help_text="the number the customer saw (last 10 digits)")
-    team = models.CharField(max_length=12, default="collections")
-    campaign_name = models.CharField(max_length=80, blank=True)
-    at = models.DateTimeField(db_index=True)
-    status = models.CharField(max_length=20, blank=True)
-    customer_picked = models.BooleanField(default=False, help_text="the customer answered (an agent may or may not have been free to take the call)")
-    agent_answered = models.BooleanField(default=False, help_text="an agent took the call")
-    talk_seconds = models.PositiveIntegerField(default=0)
-
-    class Meta:
-        indexes = [models.Index(fields=["caller_id", "at"])]
-
-
 class DialAttempt(models.Model):
     """One call Smartflo made for an agent's session, as the CRM saw it while the Dialer screen was open. Holds no phone numbers."""
 
@@ -209,6 +190,8 @@ class DialAttempt(models.Model):
     ended_at = models.DateTimeField(null=True, blank=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
     outcome_sent = models.BooleanField(default=False, help_text="Smartflo has been told the outcome of this call")
+    caller_id = models.CharField(max_length=20, blank=True, db_index=True, help_text="the number the customer saw, as configured in the CRM for the campaign when the call was seen (last 10 digits)")
+    account = models.CharField(max_length=10, default="main", help_text="the Smartflo account the campaign dialled from when the call was seen")
 
     class Meta:
         ordering = ["-started_at", "-id"]

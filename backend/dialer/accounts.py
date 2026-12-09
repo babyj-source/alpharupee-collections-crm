@@ -75,3 +75,10 @@ def not_ready_text(key=MAIN):
         return "Your Smartflo login id is not set up yet. Ask the Admin to add it under Campaigns, Setup."
     return (f"Your Smartflo login id for the {label(key)} is not set up yet. Ask the Admin to add it under Campaigns, Setup "
             f"(the second login id).")
+
+
+def campaign_caller_id(camp):
+    """The caller ID (last 10 digits) a campaign dials from as the CRM has it configured: the campaign's own number if the Head chose one, else the
+    default number of its Smartflo account."""
+    own = "".join(c for c in str(camp.caller_id or "") if c.isdigit())
+    return (own or "".join(c for c in caller_id(camp.account) if c.isdigit()))[-10:]
