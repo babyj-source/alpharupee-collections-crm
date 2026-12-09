@@ -8,7 +8,8 @@ const secs = (s) => { const n = Number(s) || 0; return `${Math.floor(n / 60)}:${
 // Head: Smartflo's call records, matched to accounts, with the recording one click away (every play is audited).
 export default function CallLog() {
   const [open, setOpen] = useState(null);
-  const [f, setF] = useState({ days: "1", status: "", direction: "", agent: "", page: 1 });
+  const [f, setF] = useState({ days: "1", status: "", direction: "", agent: "", account: "main", page: 1 });
+  const [accts, setAccts] = useState([]); // the Smartflo accounts set up on the server (the second one only when it has a token)
   const [d, setD] = useState(null);
   const [error, setError] = useState("");
   const [rec, setRec] = useState(null); // {call_id, url}
@@ -17,15 +18,17 @@ export default function CallLog() {
   useEffect(() => {
     setError(""); setD(null);
     const q = new URLSearchParams({ days: f.days, page: String(f.page) });
-    ["status", "direction", "agent"].forEach((k) => f[k] && q.set(k, f[k]));
+    ["status", "direction", "agent", "account"].forEach((k) => f[k] && q.set(k, f[k]));
     api(`/dialer/calls?${q}`).then(setD).catch((e) => setError(e.message));
   }, [f]);
+
+  useEffect(() => { api("/dialer/pools").then((r) => setAccts(r.accounts || [])).catch(() => {}); }, []);
 
   const set = (k, v) => setF({ ...f, [k]: v, page: k === "page" ? v : 1 });
 
   async function play(id) {
     setError(""); setBusy(id);
-    try { setRec({ call_id: id, ...(await api("/dialer/calls/recording", { method: "POST", body: { call_id: id } })) }); }
+    try { setRec({ call_id: id, ...(await api("/dialer/calls/recording", { method: "POST", body: { call_id: id, account: f.account } })) }); }
     catch (e) { setError(e.message); }
     finally { setBusy(""); }
   }
@@ -33,6 +36,7 @@ export default function CallLog() {
   return (
     <div className="stack">
       <div className="filters">
+        {accts.length > 1 && <select value={f.account} onChange={(e) => set("account", e.target.value)} aria-label="Smartflo account">{accts.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}</select>}
         <select value={f.days} onChange={(e) => set("days", e.target.value)} aria-label="Period">{PERIODS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
         <select value={f.status} onChange={(e) => set("status", e.target.value)} aria-label="Status"><option value="">All calls</option><option value="answered">Answered</option><option value="missed">Missed</option></select>
         <select value={f.direction} onChange={(e) => set("direction", e.target.value)} aria-label="Direction"><option value="">In and out</option><option value="outbound">Outbound</option><option value="inbound">Inbound</option></select>

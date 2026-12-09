@@ -104,6 +104,7 @@ function CampaignList({ admin }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState(null); // null = closed; {key?: ..., ...fields}
+  const [dial, setDial] = useState(null); // the Dials-from panel: {key, label, account, caller_id, numbers: [...] | null}
 
   const load = useCallback(() => api("/dialer/pools").then(setD).catch((e) => setError(e.message)), []);
   useEffect(() => { load(); }, [load]);
@@ -128,6 +129,32 @@ function CampaignList({ admin }) {
     return run(() => api("/dialer/campaigns", { method: "POST", body: body({ ...form }, true) }), `${form.label} created.`);
   };
   const [making, setMaking] = useState("");
+  const loadNumbers = async (account) => {
+    try { return (await api(`/dialer/numbers?account=${account}`)).numbers; } catch (e) { setError(e.message); return []; }
+  };
+  const openDial = async (c) => {
+    setError(""); setNotice("");
+    setDial({ key: c.key, label: c.label, account: c.account, caller_id: c.caller_id_own || "", numbers: null });
+    const numbers = await loadNumbers(c.account);
+    setDial((cur) => (cur && cur.key === c.key ? { ...cur, numbers } : cur));
+  };
+  const pickAccount = async (account) => {
+    setDial((cur) => ({ ...cur, account, caller_id: "", numbers: null }));
+    const numbers = await loadNumbers(account);
+    setDial((cur) => (cur && cur.account === account ? { ...cur, numbers } : cur));
+  };
+  const saveDial = async (e) => {
+    e.preventDefault();
+    const c = d.pools.find((x) => x.key === dial.key);
+    const moving = dial.account !== c.account;
+    if (moving && !window.confirm(`Move “${c.label}” from the ${c.account_label} to the ${(d.accounts.find((a) => a.key === dial.account) || {}).label}? It uses that account's own Smartflo campaign and lead list, and today's customers are sent again to it.`)) return;
+    setError(""); setNotice("");
+    try {
+      const r = await api(`/dialer/campaigns/${dial.key}/dialling`, { method: "PUT", body: { account: dial.account, caller_id: dial.caller_id } });
+      setNotice(`${c.label} dials from ${r.account_label}, number ${r.caller_id || "(the account's default)"}.${r.note ? " " + r.note : ""}`);
+      setDial(null); await load();
+    } catch (err) { setError(err.message); }
+  };
   const makeInSmartflo = async (c) => {
     if (!window.confirm(`Create the lead list and the dialler campaign for “${c.label}” in Smartflo now? They are named “CRM ${c.label}”.`)) return;
     setError(""); setNotice(""); setMaking(c.key);
@@ -184,18 +211,45 @@ function CampaignList({ admin }) {
         </form>
       )}
 
+      {dial && (
+        <form className="card" onSubmit={saveDial} aria-label="Dials from">
+          <h2>Where “{dial.label}” dials from</h2>
+          <div className="row">
+            {d.accounts.length > 1 && (
+              <label>Smartflo account
+                <select value={dial.account} onChange={(e) => pickAccount(e.target.value)}>
+                  {d.accounts.map((a) => <option key={a.key} value={a.key}>{a.label}{a.caller_id ? ` (${a.caller_id})` : ""}</option>)}
+                </select>
+              </label>
+            )}
+            <label>Number the customer sees
+              <select value={dial.caller_id} onChange={(e) => setDial({ ...dial, caller_id: e.target.value })} disabled={dial.numbers === null}>
+                <option value="">The account's default number</option>
+                {(dial.numbers || []).map((n) => <option key={n.id} value={n.number}>{n.number}</option>)}
+              </select>
+            </label>
+          </div>
+          <p className="muted small">
+            {dial.numbers === null ? "Loading the numbers on this Smartflo account…" : "These are the numbers on the chosen Smartflo account."} Changing the account needs everyone to press Stop
+            on this campaign first. Agents then sign in with their login for that account. The number is sent to the campaign in Smartflo straight away.
+          </p>
+          <div className="row"><button>Save</button><button type="button" className="ghost" onClick={() => setDial(null)}>Cancel</button></div>
+        </form>
+      )}
       <div className="row"><span className="grow" /><button onClick={() => { setNotice(""); setForm({ ...BLANK }); }}>New campaign</button></div>
       <div className="card scroll">
         <table>
-          <thead><tr><th>Campaign</th><th className="r">Customers waiting</th><th>Smartflo ids</th><th>Agents can start</th><th /></tr></thead>
+          <thead><tr><th>Campaign</th><th className="r">Customers waiting</th><th>Smartflo ids</th><th>Dials from</th><th>Agents can start</th><th /></tr></thead>
           <tbody>
             {d.pools.map((c) => (
               <tr key={c.key}>
                 <td>{c.label}{c.custom && <span className="chip" style={{ marginLeft: 6 }}>Custom</span>}{c.summary && <div className="muted small" style={{ maxWidth: 340, whiteSpace: "normal" }}>{c.summary}</div>}</td>
                 <td className="r">{num(c.eligible)}</td>
                 <td>{c.per_agent ? <span className="chip ok">Own for each agent ({c.agent_campaigns})</span> : c.configured ? <span className="chip ok">Set</span> : <span className="chip today">Not set</span>}</td>
+                <td>{c.account_label}<div className="muted small">{c.caller_id ? `Number ${c.caller_id}` : "No number set"}</div></td>
                 <td>{c.active ? <span className="chip ok">Yes</span> : <span className="chip">Paused</span>}</td>
                 <td>
+                  <button className="ghost" onClick={() => openDial(c)}>Number / account</button>{" "}
                   <button className="ghost" onClick={() => toggle(c)}>{c.active ? "Pause" : "Switch on"}</button>{" "}
                   {admin && !c.configured && !c.per_agent && <><button disabled={!!making} onClick={() => makeInSmartflo(c)}>{making === c.key ? "Creating…" : "Create in Smartflo"}</button>{" "}</>}
                   {admin && (c.configured || c.per_agent) && <><button className="ghost" disabled={!!making} onClick={() => sendRules(c.key)}>Update dial rules</button>{" "}</>}
@@ -222,8 +276,9 @@ function Setup() {
   const [check, setCheck] = useState(null);
   const [users, setUsers] = useState(null);
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => api("/dialer/setup").then(setD).catch((e) => setError(e.message)), []);
-  useEffect(() => { load(); }, [load]);
+  const [acct, setAcct] = useState("main");
+  const load = useCallback(() => api(`/dialer/setup?account=${acct}`).then(setD).catch((e) => setError(e.message)), [acct]);
+  useEffect(() => { setCheck(null); setUsers(null); setD(null); load(); }, [load]);
 
   const save = async (fn, ok) => {
     setError(""); setNotice("");
@@ -232,7 +287,7 @@ function Setup() {
   if (!d) return error ? <p className="error">{error}</p> : <p className="muted">Loading…</p>;
   const loadUsers = async () => {
     setError(""); setNotice("");
-    try { setUsers((await api("/dialer/smartflo/users")).users); } catch (e) { setError(e.message); }
+    try { setUsers((await api(`/dialer/smartflo/users?account=${acct}`)).users); } catch (e) { setError(e.message); }
   };
   const pickUser = (i, uid) => {
     const u = (users || []).find((x) => String(x.user_id) === uid);
@@ -242,7 +297,7 @@ function Setup() {
   const makeOutcomes = async () => {
     setBusy(true); setError(""); setNotice("");
     try {
-      const r = await api("/dialer/smartflo/outcomes", { method: "POST" });
+      const r = await api("/dialer/smartflo/outcomes", { method: "POST", body: { account: acct } });
       setNotice(r.steps.join(" "));
       await load();
     } catch (e) { setError(e.message); } finally { setBusy(false); }
@@ -254,12 +309,20 @@ function Setup() {
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
 
+      {d.accounts.length > 1 && (
+        <div className="row">
+          {d.accounts.map((a) => (
+            <button key={a.key} className={acct === a.key ? "tab on" : "tab"} onClick={() => setAcct(a.key)}>{a.label}</button>
+          ))}
+          <span className="muted small">Each Smartflo account has its own agents, outcome list and token. Pick the account you are setting up.</span>
+        </div>
+      )}
       <section className="card">
-        <h2>Connection</h2>
+        <h2>Connection{d.accounts.length > 1 ? ` (${(d.accounts.find((a) => a.key === acct) || {}).label})` : ""}</h2>
         <p>Switch: <strong>{d.status.enabled ? "ON" : "OFF"}</strong> · Account token on the server: <strong>{d.status.token_set ? "set" : "not set"}</strong> · Outgoing number: <strong>{d.status.caller_id_set ? "set" : "not set"}</strong> · Outcomes list in Smartflo: <strong>{d.status.outcome_list_id ? "made" : "made automatically with the first campaign"}</strong></p>
         <p className="muted small">The switch (<code>SMARTFLO_ENABLED</code>) and the token (<code>SMARTFLO_API_TOKEN</code>) are set on the server, never in this screen.</p>
         <div className="row">
-          <button onClick={async () => setCheck(await api("/dialer/check", { method: "POST" }))}>Test connection</button>
+          <button onClick={async () => setCheck(await api("/dialer/check", { method: "POST", body: { account: acct } }))}>Test connection</button>
           {check && <span className={check.ok ? "" : "error"}>{check.ok ? `Connected. Smartflo replied with: ${check.fields.join(", ") || "(empty)"}` : check.detail}</span>}
         </div>
       </section>
@@ -286,7 +349,7 @@ function Setup() {
                 )}
                 <td><input value={a.smartflo_email} autoComplete="off" onChange={(e) => edit("agents", a.id, i, "smartflo_email", e.target.value.replace(/\s/g, ""))} aria-label={`${a.name} Smartflo login id`} /></td>
                 <td><input inputMode="numeric" value={a.agent_number} onChange={(e) => edit("agents", a.id, i, "agent_number", e.target.value.replace(/\D/g, ""))} aria-label={`${a.name} agent number`} /></td>
-                <td><button onClick={() => save(() => api(`/dialer/agents/${a.id}`, { method: "PUT", body: { smartflo_email: a.smartflo_email, agent_number: a.agent_number } }), `${a.name} saved.`)}>Save</button></td>
+                <td><button onClick={() => save(() => api(`/dialer/agents/${a.id}`, { method: "PUT", body: { account: acct, smartflo_email: a.smartflo_email, agent_number: a.agent_number } }), `${a.name} saved.`)}>Save</button></td>
               </tr>
             ))}
             {d.agents.length === 0 && <tr><td colSpan="5" className="muted">No active agents yet. Add them under Users and roles.</td></tr>}
@@ -310,7 +373,7 @@ function Setup() {
           </tbody>
         </table>
         <div className="row" style={{ padding: "8px 10px" }}>
-          <button onClick={() => save(() => api("/dialer/dispositions", { method: "PUT", body: { map: Object.fromEntries(d.dispositions.map((x) => [x.code, x.smartflo_status_id])), codes: Object.fromEntries(d.dispositions.map((x) => [x.code, x.smartflo_code])) } }), "Outcome codes and ids saved.")}>Save outcome codes and ids</button>
+          <button onClick={() => save(() => api("/dialer/dispositions", { method: "PUT", body: { account: acct, map: Object.fromEntries(d.dispositions.map((x) => [x.code, x.smartflo_status_id])), codes: Object.fromEntries(d.dispositions.map((x) => [x.code, x.smartflo_code])) } }), "Outcome codes and ids saved.")}>Save outcome codes and ids</button>
           <button className="ghost" disabled={busy || !d.status.enabled} onClick={makeOutcomes}>{busy ? "Creating…" : d.status.outcome_list_id ? "Re-check outcomes in Smartflo" : "Create outcomes in Smartflo"}</button>
         </div>
         <p className="muted small" style={{ padding: "0 10px" }}>Agents save the outcome once, on the customer page in the CRM; the CRM passes it to Smartflo, which needs it to free the agent for the next customer. “Create in Smartflo” on a campaign makes this list (“CRM call outcomes”, {d.dispositions.length} outcomes) by itself when it is missing, and then reads each outcome's number from Smartflo. Smartflo only accepts the NUMBER when the CRM reports an outcome, so if a number is empty here, press “Re-check outcomes in Smartflo”; if it stays empty, type the number from Smartflo.</p>

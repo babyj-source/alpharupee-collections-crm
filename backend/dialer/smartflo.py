@@ -9,7 +9,7 @@ import re
 import requests
 from django.conf import settings
 
-from . import apilog
+from . import accounts, apilog
 
 
 log = logging.getLogger(__name__)
@@ -63,8 +63,14 @@ def _id(v):
 
 
 class SmartfloClient:
-    def __init__(self, http=None):
+    def __init__(self, http=None, account=accounts.MAIN):
         self.http = http or requests
+        self.account = accounts.clean(account)
+
+    @property
+    def token(self):
+        """The account token of the Smartflo account this client talks to (never sent to the browser)."""
+        return accounts.token(self.account)
 
     _prefer = {}  # remembered header form per endpoint, so a fallback is only needed once
 
@@ -107,7 +113,7 @@ class SmartfloClient:
             raise SmartfloDisabled("The dialler is switched off on this server.")
         if not token:
             raise SmartfloError("No Smartflo token is set.")
-        key = (base or "", method, re.sub(r"\d+", "#", path))
+        key = (self.account, base or "", method, re.sub(r"\d+", "#", path))
         first = self._prefer.get(key, bearer)
         try:
             data = self._send(method, path, token, first, json, params, base, patient)
@@ -129,7 +135,7 @@ class SmartfloClient:
 
     # ---- account-level token (set on the server)
     def agent_login(self, email, password):
-        data = self._call("POST", "/v1/auth/login", settings.SMARTFLO_API_TOKEN, json={"email": email, "password": password})
+        data = self._call("POST", "/v1/auth/login", self.token, json={"email": email, "password": password})
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
         token = data.get("access_token") or data.get("token") or inner.get("access_token") or inner.get("token")
         if not token:
@@ -137,7 +143,7 @@ class SmartfloClient:
         return token
 
     def bulk_add_leads(self, list_id, rows):
-        return self._call("POST", f"/v1/broadcast/lead/{list_id}", settings.SMARTFLO_API_TOKEN,
+        return self._call("POST", f"/v1/broadcast/lead/{list_id}", self.token,
                           json={"data": rows, "duplicate_option": "overwrite"}, patient=2)
 
     # ---- set-up calls (account token), from Smartflo's public API reference (docs.smartflo.tatatelebusiness.com)
@@ -150,10 +156,10 @@ class SmartfloClient:
             if last is not None:
                 params["last_seen_id"] = last
             try:
-                data = self._call("GET", path, settings.SMARTFLO_API_TOKEN, bearer=True, params=params)
+                data = self._call("GET", path, self.token, bearer=True, params=params)
             except SmartfloError as exc:
                 if last is None and exc.status in (400, 422):      # this list does not take paging inputs: ask plainly
-                    data = self._call("GET", path, settings.SMARTFLO_API_TOKEN, bearer=True)
+                    data = self._call("GET", path, self.token, bearer=True)
                 else:
                     raise
             replies.append(data)
@@ -171,7 +177,7 @@ class SmartfloClient:
         return self._all_pages("/v1/broadcast/lists")
 
     def create_lead_list(self, name, description, fields):
-        return self._call("POST", "/v1/broadcast/list", settings.SMARTFLO_API_TOKEN, bearer=True,
+        return self._call("POST", "/v1/broadcast/list", self.token, bearer=True,
                           json={"name": name, "description": description, "field": fields, "enable_outbound_based_skill": "0"})
 
     def list_campaigns(self):
@@ -180,29 +186,29 @@ class SmartfloClient:
     def create_campaign(self, body):
         """Smartflo's tested route for a dialler campaign (their e-mail): cloudphone host, account token sent plain. It answers
         only success and a message; the CRM reads the campaign list back to find the new id."""
-        data = self._call("POST", "/v1/outbound-dialer/add-dialer-campaign", settings.SMARTFLO_API_TOKEN, json=body, base=settings.SMARTFLO_CLOUDPHONE_BASE)
+        data = self._call("POST", "/v1/outbound-dialer/add-dialer-campaign", self.token, json=body, base=settings.SMARTFLO_CLOUDPHONE_BASE)
         _refusal(data, "Smartflo did not create the campaign.")
         return data
 
     def list_my_numbers(self):
         """Outgoing numbers on the account with their ids; a campaign's outbound_caller_id is the id."""
-        return self._call("GET", "/v1/my_number", settings.SMARTFLO_API_TOKEN)
+        return self._call("GET", "/v1/my_number", self.token)
 
     def list_disposition_lists(self):
         return self._all_pages("/v1/dialer/disposition_list")
 
     def create_disposition_list(self, name, description):
-        return self._call("POST", "/v1/dialer/disposition_list", settings.SMARTFLO_API_TOKEN, bearer=True,
+        return self._call("POST", "/v1/dialer/disposition_list", self.token, bearer=True,
                           json={"name": name, "description": description, "status": True})
 
     def list_disposition_statuses(self, list_id):
         """The outcomes inside one list, WITH their ids (Smartflo's dialler guide: get-disposition-status/<list id>). The list call
         above does not show them. Same host and token as campaign create; the token is tried both ways."""
-        return self._call("GET", f"/v1/outbound-dialer/get-disposition-status/{list_id}", settings.SMARTFLO_API_TOKEN, bearer=True,
+        return self._call("GET", f"/v1/outbound-dialer/get-disposition-status/{list_id}", self.token, bearer=True,
                           base=settings.SMARTFLO_CLOUDPHONE_BASE)
 
     def add_disposition_status(self, list_id, name, code):
-        return self._call("POST", "/v1/dialer/disposition_status", settings.SMARTFLO_API_TOKEN, bearer=True,
+        return self._call("POST", "/v1/dialer/disposition_status", self.token, bearer=True,
                           json={"name": name, "code": code, "dispositionList": str(list_id)})
 
     def call_records(self, from_date, to_date, page=1, limit=50, call_id=None, call_type=None, direction=None):
@@ -211,34 +217,34 @@ class SmartfloClient:
         for k, v in (("call_id", call_id), ("call_type", call_type), ("direction", direction)):
             if v:
                 params[k] = v
-        return self._call("GET", "/v1/call/records", settings.SMARTFLO_API_TOKEN, bearer=True, params=params, patient=2)
+        return self._call("GET", "/v1/call/records", self.token, bearer=True, params=params, patient=2)
 
     def list_leads(self, list_id, number=None, last_seen_id=None, limit=None):
         """The leads in a list with Smartflo's own status for each (dial_status, dialer_dial_status, call_count, retry_count, lead_picked).
         `number` asks for one phone number only: the list is shared by every agent and comes back a page at a time
         (`last_seen_id` / `limit` ask for the next page, as the other Smartflo lists do)."""
         params = {k: str(v) for k, v in (("number", number), ("last_seen_id", last_seen_id), ("limit", limit)) if v}
-        return self._call("GET", f"/v1/broadcast/leads/{list_id}", settings.SMARTFLO_API_TOKEN, bearer=True, params=params or None, patient=2)
+        return self._call("GET", f"/v1/broadcast/leads/{list_id}", self.token, bearer=True, params=params or None, patient=2)
 
     def get_campaign(self, campaign_id):
         """One dialler campaign as Smartflo stores it (its lead lists, agents and agent-wise list settings)."""
-        return self._call("GET", f"/v1/dialer/campaign/{campaign_id}", settings.SMARTFLO_API_TOKEN, bearer=True, patient=2)
+        return self._call("GET", f"/v1/dialer/campaign/{campaign_id}", self.token, bearer=True, patient=2)
 
     def update_campaign(self, campaign_id, body):
         """Change settings of a dialler campaign (every field optional; only the ones sent change)."""
-        return self._call("PUT", f"/v1/dialer/campaign/{campaign_id}", settings.SMARTFLO_API_TOKEN, bearer=True, json=body)
+        return self._call("PUT", f"/v1/dialer/campaign/{campaign_id}", self.token, bearer=True, json=body)
 
     def delete_lead(self, lead_id):
         """Remove one lead by its own id (the lead_id Smartflo shows when the list is read)."""
-        return self._call("DELETE", f"/v1/broadcast/lead/{lead_id}", settings.SMARTFLO_API_TOKEN, bearer=True, patient=2)
+        return self._call("DELETE", f"/v1/broadcast/lead/{lead_id}", self.token, bearer=True, patient=2)
 
     def delete_leads(self, list_id, field, values):
         """Remove leads from a lead list by the value of one column (for example field_0 = mobile)."""
-        return self._call("DELETE", f"/v1/broadcast/leads/{list_id}", settings.SMARTFLO_API_TOKEN, bearer=True,
+        return self._call("DELETE", f"/v1/broadcast/leads/{list_id}", self.token, bearer=True,
                           json={"field": field, "data": [str(v) for v in values]}, patient=2)
 
     def probe(self):
-        return self._call("GET", "/v1/users", settings.SMARTFLO_API_TOKEN, bearer=True, params={"limit": 1})  # the vendor's example uses Bearer here
+        return self._call("GET", "/v1/users", self.token, bearer=True, params={"limit": 1})  # the vendor's example uses Bearer here
 
     # ---- the agent's own token
     def session_create(self, token, campaign_id, name):
@@ -323,8 +329,8 @@ class SmartfloClient:
         body = {"agent_number": agent_number, "destination_number": destination, "async": 1}
         if in_session:
             body["type"] = "dialer"
-        elif settings.SMARTFLO_CALLER_ID:
-            body["caller_id"] = settings.SMARTFLO_CALLER_ID          # the account's outgoing number, as in Smartflo's own example
+        elif accounts.caller_id(self.account):
+            body["caller_id"] = accounts.caller_id(self.account)          # the account's outgoing number, as in Smartflo's own example
             body["call_timeout"] = settings.SMARTFLO_CALL_TIMEOUT
         if settings.SMARTFLO_CLICK_TO_CALL_TYPE and not in_session:
             body["type"] = settings.SMARTFLO_CLICK_TO_CALL_TYPE

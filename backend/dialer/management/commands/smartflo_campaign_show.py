@@ -43,7 +43,7 @@ class Command(BaseCommand):
         if camp is None or not camp.smartflo_campaign_id:
             raise CommandError("Unknown campaign, or it has no Smartflo campaign id.")
         try:
-            reply = views.get_client().get_campaign(camp.smartflo_campaign_id)
+            reply = views.get_client(camp.account).get_campaign(camp.smartflo_campaign_id)
         except SmartfloError as exc:
             raise CommandError(f"Smartflo said: {str(exc)[:200]}")
         shown = pick(reply)

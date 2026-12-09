@@ -50,14 +50,14 @@ class Command(BaseCommand):
             raise CommandError("Unknown campaign.")
         list_id = camp.smartflo_list_id
         if camp.per_agent:
-            route = camp.routes.filter(user__email__iexact=agent or "").first()
+            route = camp.routes.filter(account=camp.account, user__email__iexact=agent or "").first()
             if route is None:
                 raise CommandError("This campaign has a list for each agent: add --agent <e-mail>. Agents with one: "
-                                   + ", ".join(camp.routes.values_list("user__email", flat=True)))
+                                   + ", ".join(camp.routes.filter(account=camp.account).values_list("user__email", flat=True)))
             list_id = route.smartflo_list_id
         if not list_id:
             raise CommandError("The campaign has no Smartflo list id.")
-        client = views.get_client()
+        client = views.get_client(camp.account)
         leads, pages, complete = read_list(client, list_id)
         today = timezone.localdate()
         sent_today = set(PushedLead.objects.filter(campaign=camp, pushed_on=today).values_list("loan__account_id", flat=True))
